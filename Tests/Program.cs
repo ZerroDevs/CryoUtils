@@ -1106,6 +1106,112 @@ namespace CryoUtils.Tests
                 }
             });
 
+            Test("UpdateCompletionService tracks pending, applied, and cleared state", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "CryoUtils.Tests", "uc_" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(dir);
+                string stateFile = Path.Combine(dir, "completion.json");
+                try
+                {
+                    string? id = UpdateCompletionService.RecordPending("0.0.102", "0.0.103", stateFile);
+                    AssertTrue(!string.IsNullOrEmpty(id));
+                    AssertTrue(UpdateCompletionService.ReadPending("0.0.103", stateFile) == null);
+                    AssertTrue(UpdateCompletionService.MarkApplied(id!, stateFile));
+                    var completed = UpdateCompletionService.ReadPending("0.0.103", stateFile);
+                    AssertTrue(completed != null);
+                    AssertEqual("0.0.102", completed!.FromVersion);
+                    AssertEqual("0.0.103", completed.ToVersion);
+                    UpdateCompletionService.Clear(stateFile);
+                    AssertTrue(!File.Exists(stateFile));
+                }
+                finally
+                {
+                    try { Directory.Delete(dir, recursive: true); } catch { }
+                }
+            });
+
+            Test("UpdateStatusService records and restores check state", () =>
+            {
+                var status = UpdateStatusService.Instance;
+                status.Record(UpdateCheckOutcome.Available, "0.0.104", "v0.0.104", persist: false);
+                AssertTrue(status.Outcome == UpdateCheckOutcome.Available);
+                AssertEqual("0.0.104", status.Version);
+
+                var restored = new AppSettings
+                {
+                    LastUpdateCheckUtc = new DateTime(2026, 12, 3, 12, 0, 0, DateTimeKind.Utc),
+                    LastUpdateOutcome = "RateLimited",
+                    LastUpdateVersion = "0.0.103",
+                    LastUpdateDetail = "Wait 10m"
+                };
+                status.Restore(restored);
+                AssertTrue(status.Outcome == UpdateCheckOutcome.RateLimited);
+                AssertEqual("Wait 10m", status.Detail);
+            });
+
+            Test("UpdaterService channel selection and SemVer comparison handle Stable and Preview", () =>
+            {
+                AssertTrue(UpdaterService.IsNewer("v0.0.104", "0.0.103"));
+                AssertTrue(UpdaterService.IsNewer("0.0.104-preview.1", "0.0.103"));
+                AssertTrue(UpdaterService.IsNewer("0.0.104", "0.0.104-preview.2"));
+                AssertTrue(!UpdaterService.IsNewer("0.0.104-preview.2", "0.0.104"));
+
+                using var doc = System.Text.Json.JsonDocument.Parse("""
+                [
+                  { "tag_name": "v0.0.105-preview.1", "prerelease": true, "draft": false, "assets": [] },
+                  { "tag_name": "v0.0.104", "prerelease": false, "draft": false, "assets": [] }
+                ]
+                """);
+                var stable = UpdaterService.SelectReleaseForChannel(doc.RootElement, "Stable");
+                var preview = UpdaterService.SelectReleaseForChannel(doc.RootElement, "Preview");
+                AssertEqual("0.0.104", stable!.VersionString);
+                AssertEqual("0.0.105-preview.1", preview!.VersionString);
+            });
+
+            Test("UpdaterService.IsSafeRelativePath rejects traversal, rooted, ADS, and DOS names", () =>
+            {
+                AssertTrue(UpdaterService.IsSafeRelativePath("CryoUtils.exe"));
+                AssertTrue(UpdaterService.IsSafeRelativePath("sub/folder/file.dll"));
+                AssertTrue(!UpdaterService.IsSafeRelativePath("../CryoUtils.exe"));
+                AssertTrue(!UpdaterService.IsSafeRelativePath(@"C:\Windows\System32\x.dll"));
+                AssertTrue(!UpdaterService.IsSafeRelativePath("CryoUtils.exe:stream"));
+                AssertTrue(!UpdaterService.IsSafeRelativePath("CON"));
+                AssertTrue(!UpdaterService.IsSafeRelativePath("sub/NUL.txt"));
+            });
+
+            Test("UpdaterService.CanRunIdleAutoUpdate enforces all busy and battery guards", () =>
+            {
+                var ok = new AutoUpdateIdleConditions(true, true, false, false, false, false, false);
+                AssertTrue(UpdaterService.CanRunIdleAutoUpdate(ok));
+                AssertTrue(!UpdaterService.CanRunIdleAutoUpdate(ok with { AutoInstallUpdates = false }));
+                AssertTrue(!UpdaterService.CanRunIdleAutoUpdate(ok with { IsRecordingActive = true }));
+                AssertTrue(!UpdaterService.CanRunIdleAutoUpdate(ok with { IsOverlayOpen = true }));
+                AssertTrue(!UpdaterService.CanRunIdleAutoUpdate(ok with { IsReplayBusy = true }));
+                AssertTrue(!UpdaterService.CanRunIdleAutoUpdate(ok with { IsInteractiveUiOpen = true }));
+                AssertTrue(!UpdaterService.CanRunIdleAutoUpdate(ok with { IsCriticalLowBattery = true }));
+            });
+
+            Test("UpdateBackupService verifies backup SHA-256 and detects tampering", () =>
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "CryoUtils.Tests", "bk_" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(dir);
+                try
+                {
+                    string src = Path.Combine(dir, "CryoUtils.exe");
+                    File.WriteAllBytes(src, new byte[] { 10, 20, 30, 40, 50 });
+                    string bkFolder = Path.Combine(dir, "Rollback");
+                    UpdateBackupService.CreateVerifiedBackup(src, "0.0.103", bkFolder);
+                    AssertTrue(UpdateBackupService.VerifyBackup(bkFolder));
+
+                    File.WriteAllBytes(Path.Combine(bkFolder, "CryoUtils.previous.exe"), new byte[] { 99, 20, 30, 40, 50 });
+                    AssertTrue(!UpdateBackupService.VerifyBackup(bkFolder));
+                }
+                finally
+                {
+                    try { Directory.Delete(dir, recursive: true); } catch { }
+                }
+            });
+
             if (Environment.GetEnvironmentVariable("CRYO_RECORDER_SMOKE") == "1")
             {
                 Test("media foundation encoder and replay remux smoke", () =>

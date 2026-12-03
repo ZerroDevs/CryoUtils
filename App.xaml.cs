@@ -34,6 +34,17 @@ namespace CryoUtils
         private ToastWindow? _toast;
         private RecordingBarWindow? _activeRecordingBar;
         private RecordingHudWindow? _replayHud;
+        private DispatcherTimer? _updateCheckTimer;
+        private static readonly TimeSpan DashboardUpdateInterval = TimeSpan.FromMinutes(5);
+        private static readonly TimeSpan TrayUpdateInterval = TimeSpan.FromMinutes(30);
+        private DateTime _lastAutomaticUpdateCheckUtc = DateTime.MinValue;
+        private bool _updateCheckInProgress;
+        private bool _autoUpdateInProgress;
+        private string? _autoUpdateAttemptedVersion;
+
+        public UpdateInfo? AvailableUpdate { get; private set; }
+        public UpdateCompletionInfo? PendingUpdateSuccess { get; private set; }
+        public event Action? UpdateAvailabilityChanged;
         private string? _lastLanguage;
         private bool _lastContextMenuEnabled;
         private bool _lastScreenshotOnly;
@@ -129,6 +140,15 @@ namespace CryoUtils
             }
 
             var settings = SettingsService.Instance.Current;
+            int markAppliedIdx = Array.FindIndex(e.Args, a =>
+                string.Equals(a, "--mark-update-applied", StringComparison.OrdinalIgnoreCase));
+            if (markAppliedIdx >= 0 && markAppliedIdx + 1 < e.Args.Length)
+            {
+                UpdateCompletionService.MarkApplied(e.Args[markAppliedIdx + 1]);
+            }
+
+            UpdateStatusService.Instance.Restore(settings);
+            PendingUpdateSuccess = UpdateCompletionService.ReadPending(UpdaterService.CurrentVersion);
             if (e.Args.Any(argument =>
                     string.Equals(argument, "--safe-mode", StringComparison.OrdinalIgnoreCase)))
             {
@@ -257,6 +277,7 @@ namespace CryoUtils
             // Pre-load UI resources eagerly so the first hotkey/tray-click capture
             // does not pay the dictionary-merge cost (~100-300 ms) on the UI thread.
             EnsureUiResourcesLoaded();
+            ScheduleAutomaticUpdateCheck(checkNow: true);
 
             ApplyHotkeys();
             if (!settings.ScreenshotOnlyMode)
@@ -306,6 +327,7 @@ namespace CryoUtils
                 _dashboard.Closed += (_, _) =>
                 {
                     _dashboard = null;
+                    ScheduleAutomaticUpdateCheck();
                     RecentCaptureService.Instance.ReleaseBackgroundCache(SettingsService.Instance.Current.ScreenshotOnlyMode);
                     if (!_exiting)
                     {
@@ -322,6 +344,7 @@ namespace CryoUtils
                 _dashboard.Show();
                 _dashboard.PlayTrayRevealAnimation(animateReveal);
             }
+            ScheduleAutomaticUpdateCheck();
             if (_dashboard.WindowState == WindowState.Minimized)
             {
                 _dashboard.WindowState = WindowState.Normal;
@@ -1036,6 +1059,7 @@ namespace CryoUtils
                 CryoContextMenuService.RegisterAll();
             }
             StartupService.Sync(settings.StartWithWindows, settings.StartWithWindowsAsAdmin);
+            ScheduleAutomaticUpdateCheck();
             bool full = !settings.ScreenshotOnlyMode;
             ClipboardService.Instance.SetEnabled(full && settings.ClipboardHistoryEnabled);
             ClipboardService.Instance.SetPersistence(settings.ClipboardPersistenceEnabled);
@@ -1797,8 +1821,325 @@ namespace CryoUtils
             }
         }
 
+        public void ScheduleAutomaticUpdateCheck(bool checkNow = false)
+        {
+            var settings = SettingsService.Instance.Current;
+            if (!settings.AutomaticUpdateChecks || _exiting)
+            {
+                if (_updateCheckTimer != null)
+                {
+                    _updateCheckTimer.Stop();
+                    _updateCheckTimer.Tick -= OnUpdateCheckTimerTick;
+                    _updateCheckTimer = null;
+                }
+                return;
+            }
+
+            bool dashboardVisible = _dashboard != null && _dashboard.IsVisible;
+            TimeSpan interval = dashboardVisible ? DashboardUpdateInterval : TrayUpdateInterval;
+            bool hadTimer = _updateCheckTimer != null;
+            if (hadTimer && _updateCheckTimer!.Interval == interval)
+            {
+                if (checkNow)
+                {
+                    TryRunAutomaticUpdateCheck(TimeSpan.Zero);
+                }
+                return;
+            }
+
+            if (_updateCheckTimer != null)
+            {
+                _updateCheckTimer.Stop();
+                _updateCheckTimer.Tick -= OnUpdateCheckTimerTick;
+            }
+
+            _updateCheckTimer = new DispatcherTimer { Interval = interval };
+            _updateCheckTimer.Tick += OnUpdateCheckTimerTick;
+            _updateCheckTimer.Start();
+
+            if (checkNow || !hadTimer)
+            {
+                TryRunAutomaticUpdateCheck(TimeSpan.Zero);
+            }
+        }
+
+        private void OnUpdateCheckTimerTick(object? sender, EventArgs e)
+        {
+            TryRunAutomaticUpdateCheck(TimeSpan.Zero);
+            TryRunIdleAutoUpdateIfDue();
+        }
+
+        private void TryRunAutomaticUpdateCheck(TimeSpan minimumGap)
+        {
+            if (_exiting || _updateCheckInProgress || !SettingsService.Instance.Current.AutomaticUpdateChecks)
+            {
+                return;
+            }
+
+            if (minimumGap > TimeSpan.Zero && DateTime.UtcNow - _lastAutomaticUpdateCheckUtc < minimumGap)
+            {
+                return;
+            }
+
+            _lastAutomaticUpdateCheckUtc = DateTime.UtcNow;
+            _ = RunAutomaticUpdateCheckAsync();
+        }
+
+        public async Task<UpdateInfo?> RunManualUpdateCheckAsync()
+        {
+            if (_updateCheckInProgress)
+            {
+                return AvailableUpdate;
+            }
+
+            _updateCheckInProgress = true;
+            try
+            {
+                var settings = SettingsService.Instance.Current;
+                var info = await UpdaterService.CheckAsync(settings.UpdateChannel);
+                if (info != null)
+                {
+                    UpdateStatusService.Instance.Record(
+                        UpdateCheckOutcome.Available,
+                        info.VersionString,
+                        info.Tag);
+                    AvailableUpdate = info;
+                    UpdateAvailabilityChanged?.Invoke();
+                }
+                else
+                {
+                    UpdateStatusService.Instance.Record(
+                        UpdateCheckOutcome.UpToDate,
+                        UpdaterService.CurrentVersion);
+                    if (AvailableUpdate != null)
+                    {
+                        AvailableUpdate = null;
+                        UpdateAvailabilityChanged?.Invoke();
+                    }
+                }
+
+                return info;
+            }
+            catch (UpdateRateLimitException ex)
+            {
+                UpdateStatusService.Instance.Record(
+                    UpdateCheckOutcome.RateLimited,
+                    UpdaterService.CurrentVersion,
+                    ex.Message);
+                throw;
+            }
+            catch (Exception ex)
+            {
+                UpdateStatusService.Instance.Record(
+                    UpdateCheckOutcome.Failed,
+                    UpdaterService.CurrentVersion,
+                    ex.Message);
+                throw;
+            }
+            finally
+            {
+                _updateCheckInProgress = false;
+            }
+        }
+
+        private async Task RunAutomaticUpdateCheckAsync()
+        {
+            if (_updateCheckInProgress || _exiting)
+            {
+                return;
+            }
+
+            _updateCheckInProgress = true;
+            try
+            {
+                await Task.Delay(1200);
+                if (_exiting)
+                {
+                    return;
+                }
+
+                var settings = SettingsService.Instance.Current;
+                var info = await UpdaterService.CheckAsync(settings.UpdateChannel);
+                if (info != null)
+                {
+                    UpdateStatusService.Instance.Record(
+                        UpdateCheckOutcome.Available,
+                        info.VersionString,
+                        info.Tag);
+                    AvailableUpdate = info;
+                    UpdateAvailabilityChanged?.Invoke();
+
+                    bool skipped = string.Equals(
+                        settings.SkippedUpdateVersion,
+                        info.VersionString,
+                        StringComparison.OrdinalIgnoreCase);
+                    bool snoozed = settings.UpdateSnoozedUntilUtc.HasValue &&
+                                   settings.UpdateSnoozedUntilUtc.Value > DateTime.UtcNow;
+
+                    if (!skipped && !snoozed &&
+                        !string.Equals(settings.LastNotifiedUpdateVersion, info.VersionString, StringComparison.OrdinalIgnoreCase))
+                    {
+                        settings.LastNotifiedUpdateVersion = info.VersionString;
+                        SettingsService.Instance.SaveWithoutNotification();
+                        ShowToast(LocalizationService.Format("Update_NotificationBody", info.VersionString));
+                    }
+
+                    TryRunIdleAutoUpdateIfDue();
+                }
+                else
+                {
+                    UpdateStatusService.Instance.Record(
+                        UpdateCheckOutcome.UpToDate,
+                        UpdaterService.CurrentVersion);
+                    if (AvailableUpdate != null)
+                    {
+                        AvailableUpdate = null;
+                        UpdateAvailabilityChanged?.Invoke();
+                    }
+                }
+            }
+            catch (UpdateRateLimitException ex)
+            {
+                UpdateStatusService.Instance.Record(
+                    UpdateCheckOutcome.RateLimited,
+                    UpdaterService.CurrentVersion,
+                    ex.Message);
+            }
+            catch (Exception ex)
+            {
+                UpdateStatusService.Instance.Record(
+                    UpdateCheckOutcome.Failed,
+                    UpdaterService.CurrentVersion,
+                    ex.Message);
+            }
+            finally
+            {
+                _updateCheckInProgress = false;
+            }
+        }
+
+        internal void TryRunIdleAutoUpdateIfDue()
+        {
+            if (_exiting || _autoUpdateInProgress || _updateCheckInProgress)
+            {
+                return;
+            }
+
+            var release = AvailableUpdate;
+            if (release == null || !release.HasAsset || !UpdaterService.IsNewer(release.VersionString, UpdaterService.CurrentVersion))
+            {
+                return;
+            }
+
+            var settings = SettingsService.Instance.Current;
+            if (string.Equals(_autoUpdateAttemptedVersion, release.VersionString, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(settings.SkippedUpdateVersion, release.VersionString, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            var conditions = new AutoUpdateIdleConditions(
+                AutomaticUpdateChecks: settings.AutomaticUpdateChecks,
+                AutoInstallUpdates: settings.AutoInstallUpdates,
+                IsRecordingActive: _recordingActive || _activeRecordingBar != null,
+                IsOverlayOpen: CaptureController.Instance.IsActive,
+                IsReplayBusy: ReplayService.Instance.IsRunning,
+                IsInteractiveUiOpen: (_dashboard != null && _dashboard.IsVisible) || _imageEditor != null,
+                IsCriticalLowBattery: IsCriticalLowBattery());
+
+            if (!UpdaterService.CanRunIdleAutoUpdate(conditions))
+            {
+                return;
+            }
+
+            _ = RunIdleAutoUpdateAsync(release);
+        }
+
+        private async Task RunIdleAutoUpdateAsync(UpdateInfo release)
+        {
+            if (_autoUpdateInProgress || _exiting)
+            {
+                return;
+            }
+
+            _autoUpdateInProgress = true;
+            _autoUpdateAttemptedVersion = release.VersionString;
+            try
+            {
+                var settings = SettingsService.Instance.Current;
+                if (settings.SaveRollbackOnUpdate)
+                {
+                    try { UpdaterService.CreateBackup(); } catch { }
+                }
+
+                string installer = await UpdaterService.DownloadAsync(release);
+                if (_exiting)
+                {
+                    return;
+                }
+
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    if (!_exiting)
+                    {
+                        UpdaterService.ApplyUpdate(installer, release.VersionString);
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                DiagnosticsService.Log("Idle auto-update failed", ex);
+            }
+            finally
+            {
+                _autoUpdateInProgress = false;
+            }
+        }
+
+        public void DismissUpdateSuccessBanner()
+        {
+            PendingUpdateSuccess = null;
+            UpdateCompletionService.Clear();
+            UpdateAvailabilityChanged?.Invoke();
+        }
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        private struct SYSTEM_POWER_STATUS
+        {
+            public byte ACLineStatus;
+            public byte BatteryFlag;
+            public byte BatteryLifePercent;
+            public byte SystemStatusFlag;
+            public int BatteryLifeTime;
+            public int BatteryFullLifeTime;
+        }
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        private static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS lpSystemPowerStatus);
+
+        private static bool IsCriticalLowBattery()
+        {
+            try
+            {
+                if (GetSystemPowerStatus(out var status) &&
+                    status.ACLineStatus == 0 &&
+                    (status.BatteryFlag & 128) == 0 &&
+                    status.BatteryLifePercent is > 0 and < 15)
+                {
+                    return true;
+                }
+            }
+            catch
+            {
+            }
+
+            return false;
+        }
+
         protected override void OnExit(ExitEventArgs e)
         {
+            _updateCheckTimer?.Stop();
+            _updateCheckTimer = null;
             _tray?.Dispose();
             _tray = null;
             GlobalHotkeyService.Instance.Dispose();

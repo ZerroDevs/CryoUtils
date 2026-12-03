@@ -80,6 +80,10 @@ namespace CryoUtils.Views
             FileActionQueueService.Instance.Changed += RefreshActivityCenter;
             UploadHistoryService.Instance.Changed += RefreshActivityCenter;
             TopmostService.Instance.StateChanged += RefreshActivityCenter;
+            if (App.CurrentApp != null)
+            {
+                App.CurrentApp.UpdateAvailabilityChanged += OnUpdateAvailabilityChanged;
+            }
 
             _replayTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
             _replayTimer.Tick += (_, _) =>
@@ -118,6 +122,7 @@ namespace CryoUtils.Views
             LocalizationService.Instance.ApplyWindow(this);
             PositionAboveTray();
             RefreshPinnedState();
+            RefreshUpdateBanners();
             RefreshClipboardState();
             UpdateHotkeyStatus();
             RefreshReplayCard();
@@ -249,6 +254,7 @@ namespace CryoUtils.Views
             ApplyActivityCenterExpanded(SettingsService.Instance.Current.ActivityCenterExpanded, refresh: false);
             ApplyRecentScope();
             RefreshPinnedState();
+            RefreshUpdateBanners();
             RefreshClipboardState();
             UpdateModuleSummary();
             UpdateHotkeyStatus();
@@ -1089,6 +1095,7 @@ namespace CryoUtils.Views
                 RefreshRecentBulkBar();
                 _hotkeysTab?.RefreshRows();
                 RefreshPinnedState();
+            RefreshUpdateBanners();
                 RefreshClipboardState();
                 UpdateModuleSummary();
                 UpdateHotkeyStatus();
@@ -2529,47 +2536,142 @@ namespace CryoUtils.Views
             }
         }
 
-        private async void MaybeAutoCheckUpdates()
+        private DispatcherTimer? _updateSnoozeTimer;
+        private bool _updateBannerClosedThisSession;
+
+        private void MaybeAutoCheckUpdates() => RefreshUpdateBanners();
+
+        private void OnUpdateAvailabilityChanged() =>
+            Dispatcher.BeginInvoke(new Action(RefreshUpdateBanners));
+
+        public void RefreshUpdateBanners()
         {
+            var app = App.CurrentApp;
+            var completion = app?.PendingUpdateSuccess;
+            if (completion != null && UpdateSuccessBanner != null && TxtUpdateSuccess != null)
+            {
+                TxtUpdateSuccess.Text = LocalizationService.Format(
+                    "Update_SuccessBanner",
+                    completion.FromVersion,
+                    completion.ToVersion);
+                UpdateSuccessBanner.Visibility = Visibility.Visible;
+            }
+            else if (UpdateSuccessBanner != null)
+            {
+                UpdateSuccessBanner.Visibility = Visibility.Collapsed;
+            }
+
+            _updateSnoozeTimer?.Stop();
+            _updateSnoozeTimer = null;
+
+            var release = app?.AvailableUpdate;
             var settings = SettingsService.Instance.Current;
-            if (!settings.AutomaticUpdateChecks || settings.ScreenshotOnlyMode)
+            bool snoozed = settings.UpdateSnoozedUntilUtc.HasValue &&
+                           settings.UpdateSnoozedUntilUtc.Value > DateTime.UtcNow;
+            bool skipped = release != null &&
+                           string.Equals(settings.SkippedUpdateVersion, release.VersionString, StringComparison.OrdinalIgnoreCase);
+
+            if (snoozed && settings.UpdateSnoozedUntilUtc.HasValue)
+            {
+                TimeSpan remaining = settings.UpdateSnoozedUntilUtc.Value - DateTime.UtcNow;
+                if (remaining > TimeSpan.Zero && remaining <= TimeSpan.FromHours(24))
+                {
+                    _updateSnoozeTimer = new DispatcherTimer { Interval = remaining };
+                    _updateSnoozeTimer.Tick += (_, _) => RefreshUpdateBanners();
+                    _updateSnoozeTimer.Start();
+                }
+            }
+
+            if (UpdateBanner != null &&
+                release != null &&
+                !_updateBannerClosedThisSession &&
+                !snoozed &&
+                !skipped)
+            {
+                TxtUpdateBannerVersion.Text = $"v{release.VersionString}";
+                UpdateBanner.Visibility = Visibility.Visible;
+            }
+            else if (UpdateBanner != null)
+            {
+                UpdateBanner.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        private void BtnUpdateSuccessClose_Click(object sender, RoutedEventArgs e) =>
+            App.CurrentApp?.DismissUpdateSuccessBanner();
+
+        private async void BtnUpdateBannerUpdate_Click(object sender, RoutedEventArgs e)
+        {
+            var release = App.CurrentApp?.AvailableUpdate;
+            if (release == null)
             {
                 return;
             }
 
-            DateTime? last = settings.LastUpdateCheckUtc;
-            if (last.HasValue && DateTime.UtcNow - last.Value < TimeSpan.FromHours(24))
+            if (!release.HasAsset)
             {
+                UpdaterService.OpenReleasePage(release);
                 return;
             }
 
-            await Task.Delay(1200);
+            BtnUpdateBannerUpdate.IsEnabled = false;
             try
             {
-                var info = await UpdaterService.CheckAsync();
-                settings.LastUpdateCheckUtc = DateTime.UtcNow;
-                if (info != null)
+                if (SettingsService.Instance.Current.SaveRollbackOnUpdate)
                 {
-                    settings.LastUpdateOutcome = "available";
-                    settings.LastUpdateVersion = info.Version.ToString();
-                    App.CurrentApp?.ShowToast(LocalizationService.Format("About_UpdateAvailable", info.Version));
+                    try { UpdaterService.CreateBackup(); } catch { }
                 }
-                else
-                {
-                    settings.LastUpdateOutcome = "current";
-                    settings.LastUpdateVersion = UpdaterService.CurrentVersion;
-                }
-                SettingsService.Instance.SaveWithoutNotification();
+
+                string installer = await UpdaterService.DownloadAsync(release);
+                UpdaterService.ApplyUpdate(installer, release.VersionString);
             }
-            catch
+            catch (Exception ex)
             {
-                settings.LastUpdateOutcome = "failed";
+                BtnUpdateBannerUpdate.IsEnabled = true;
+                App.CurrentApp?.ShowToast(ex.Message);
+            }
+        }
+
+        private void BtnUpdateBannerAbout_Click(object sender, RoutedEventArgs e)
+        {
+            ShowTab("General");
+            _generalTab?.BringUpdatesIntoView();
+        }
+
+        private void BtnUpdateBannerLater_Click(object sender, RoutedEventArgs e)
+        {
+            var settings = SettingsService.Instance.Current;
+            settings.UpdateSnoozedUntilUtc = DateTime.UtcNow.AddHours(24);
+            SettingsService.Instance.SaveWithoutNotification();
+            RefreshUpdateBanners();
+        }
+
+        private void BtnUpdateBannerSkip_Click(object sender, RoutedEventArgs e)
+        {
+            var release = App.CurrentApp?.AvailableUpdate;
+            if (release != null)
+            {
+                var settings = SettingsService.Instance.Current;
+                settings.SkippedUpdateVersion = release.VersionString;
                 SettingsService.Instance.SaveWithoutNotification();
             }
+            RefreshUpdateBanners();
+        }
+
+        private void BtnUpdateBannerClose_Click(object sender, RoutedEventArgs e)
+        {
+            _updateBannerClosedThisSession = true;
+            RefreshUpdateBanners();
         }
 
         protected override void OnClosed(EventArgs e)
         {
+            _updateSnoozeTimer?.Stop();
+            _updateSnoozeTimer = null;
+            if (App.CurrentApp != null)
+            {
+                App.CurrentApp.UpdateAvailabilityChanged -= OnUpdateAvailabilityChanged;
+            }
             RecentCaptureService.Instance.Items.CollectionChanged -= RecentItems_CollectionChanged;
             RecentCaptureService.Instance.AllTimeItems.CollectionChanged -= RecentItems_CollectionChanged;
             TopmostService.Instance.StateChanged -= RefreshPinnedState;

@@ -159,11 +159,28 @@
                 <TextBlock Text="{DynamicResource About_Privacy}" Style="{StaticResource MutedText}" Margin="0,0,0,3"/>
                 <TextBlock Text="{DynamicResource App_Copyright}" Style="{StaticResource MutedText}" FlowDirection="LeftToRight" HorizontalAlignment="Left" Margin="0,0,0,10"/>
 
-                <TextBlock Text="{DynamicResource About_Updates}" Style="{StaticResource SectionTitle}"/>
+                <TextBlock x:Name="TxtUpdatesSection" Text="{DynamicResource About_Updates}" Style="{StaticResource SectionTitle}"/>
                 <TextBlock Text="{DynamicResource About_UpdatesDesc}" Style="{StaticResource MutedText}" Margin="0,3,0,8"/>
                 <CheckBox x:Name="ChkAutoUpdates" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource About_Automatic}" Checked="Setting_Changed" Unchecked="Setting_Changed"/>
+                <CheckBox x:Name="ChkAutoInstallUpdates" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource Settings_AutoInstallUpdates}" Margin="0,8,0,0" Checked="Setting_Changed" Unchecked="Setting_Changed"/>
+                <TextBlock Text="{DynamicResource Settings_AutoInstallUpdatesDesc}" Style="{StaticResource MutedText}" Margin="24,2,0,0"/>
                 <CheckBox x:Name="ChkSaveRollback" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource About_Rollback}" Margin="0,8,0,0" Checked="Setting_Changed" Unchecked="Setting_Changed"/>
                 <TextBlock Text="{DynamicResource About_RollbackDesc}" Style="{StaticResource MutedText}" Margin="24,2,0,0"/>
+
+                <Grid Margin="0,10,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel VerticalAlignment="Center" Margin="0,0,10,0">
+                        <TextBlock Text="{DynamicResource Settings_UpdateChannel}" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="12" FontWeight="SemiBold"/>
+                        <TextBlock Text="{DynamicResource Settings_UpdateChannelDesc}" Style="{StaticResource MutedText}" Margin="0,2,0,0"/>
+                    </StackPanel>
+                    <ComboBox x:Name="CmbUpdateChannel" Grid.Column="1" Width="120" Style="{StaticResource CryoComboBox}" SelectionChanged="CmbUpdateChannel_SelectionChanged" VerticalAlignment="Center">
+                        <ComboBoxItem Tag="Stable" Content="{DynamicResource Settings_UpdateChannelStable}"/>
+                        <ComboBoxItem Tag="Preview" Content="{DynamicResource Settings_UpdateChannelPreview}"/>
+                    </ComboBox>
+                </Grid>
 
                 <Border Style="{StaticResource InsetBorder}" Margin="0,10,0,0" Padding="10,8">
                     <Grid>
@@ -178,6 +195,8 @@
                         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                             <Button x:Name="BtnCheckUpdates" Content="{DynamicResource About_Check}" Style="{StaticResource SecondaryButton}" Click="BtnCheckUpdates_Click"/>
                             <Button x:Name="BtnDownloadUpdate" Content="{DynamicResource About_Download}" Style="{StaticResource PrimaryButton}" Click="BtnDownloadUpdate_Click" Margin="6,0,0,0" Visibility="Collapsed"/>
+                            <Button x:Name="BtnCancelUpdate" Content="{DynamicResource Settings_CancelUpdate}" Style="{StaticResource SecondaryButton}" Click="BtnCancelUpdate_Click" Margin="6,0,0,0" Visibility="Collapsed"/>
+                            <Button x:Name="BtnClearUpdateCache" Content="{DynamicResource Settings_ClearCache}" Style="{StaticResource SecondaryButton}" Click="BtnClearUpdateCache_Click" Margin="6,0,0,0" Visibility="Collapsed" ToolTip="{DynamicResource Settings_DownloadCacheClearTooltip}"/>
                         </StackPanel>
                     </Grid>
                 </Border>

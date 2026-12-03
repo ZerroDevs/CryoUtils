@@ -139,7 +139,11 @@ namespace CryoUtils.Models
 
         // Updates
         public bool AutomaticUpdateChecks { get; set; } = true;
+        public bool AutoInstallUpdates { get; set; } = false;
+        public string UpdateChannel { get; set; } = "Stable";
         public bool SaveRollbackOnUpdate { get; set; } = true;
+        public string SkippedUpdateVersion { get; set; } = "";
+        public DateTime? UpdateSnoozedUntilUtc { get; set; }
         public DateTime? LastUpdateCheckUtc { get; set; }
         public string LastUpdateOutcome { get; set; } = "";
         public string LastUpdateVersion { get; set; } = "";

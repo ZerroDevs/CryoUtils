@@ -2,17 +2,40 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Reflection;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 
 namespace CryoUtils.Services
 {
+    public sealed class UpdateRateLimitException : InvalidOperationException
+    {
+        public int WaitMinutes { get; }
+
+        public UpdateRateLimitException(int waitMinutes)
+            : base(LocalizationService.Format("Update_RateLimited", Math.Max(1, waitMinutes)))
+        {
+            WaitMinutes = Math.Max(1, waitMinutes);
+        }
+    }
+
+    public sealed record AutoUpdateIdleConditions(
+        bool AutomaticUpdateChecks,
+        bool AutoInstallUpdates,
+        bool IsRecordingActive,
+        bool IsOverlayOpen,
+        bool IsReplayBusy,
+        bool IsInteractiveUiOpen,
+        bool IsCriticalLowBattery);
+
     public sealed class UpdateInfo
     {
         public Version Version { get; init; } = new(0, 0);
+        public string VersionString { get; init; } = "";
         public string Tag { get; init; } = "";
         public string Name { get; init; } = "";
         public string Notes { get; init; } = "";
@@ -21,14 +44,18 @@ namespace CryoUtils.Services
         public string AssetUrl { get; init; } = "";
         public string ChecksumName { get; init; } = "";
         public string ChecksumUrl { get; init; } = "";
+        public bool IsPrerelease { get; init; }
         public DateTime PublishedAt { get; init; }
         public bool HasAsset => !string.IsNullOrEmpty(AssetUrl);
     }
 
     public static class UpdaterService
     {
-        private const string LatestReleaseUrl =
-            "https://api.github.com/repos/ZerroDevs/CryoUtils/releases/latest";
+        private const string ReleasesListUrl =
+            "https://api.github.com/repos/ZerroDevs/CryoUtils/releases?per_page=10";
+
+        private const long MaxDownloadBytes = 250L * 1024 * 1024;
+        private const long MinFreeSpaceMarginBytes = 32L * 1024 * 1024;
 
         private static readonly HttpClient Http = CreateClient();
 
@@ -84,9 +111,78 @@ namespace CryoUtils.Services
             return client;
         }
 
-        public static async Task<UpdateInfo?> CheckAsync()
+        public static string DownloadCacheFolder => Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "CryoUtils",
+            "Update",
+            "Downloads");
+
+        public static string NormalizeChannel(string? channel) =>
+            string.Equals(channel?.Trim(), "Preview", StringComparison.OrdinalIgnoreCase)
+                ? "Preview"
+                : "Stable";
+
+        public static long GetDownloadCacheBytes()
         {
-            using var response = await Http.GetAsync(LatestReleaseUrl).ConfigureAwait(false);
+            try
+            {
+                if (!Directory.Exists(DownloadCacheFolder))
+                {
+                    return 0;
+                }
+
+                long total = 0;
+                foreach (string file in Directory.EnumerateFiles(DownloadCacheFolder))
+                {
+                    total += new FileInfo(file).Length;
+                }
+
+                return total;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
+        public static void ClearDownloadCache()
+        {
+            try
+            {
+                if (Directory.Exists(DownloadCacheFolder))
+                {
+                    Directory.Delete(DownloadCacheFolder, recursive: true);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static async Task<UpdateInfo?> CheckAsync(string? channel = null)
+        {
+            string normalizedChannel = NormalizeChannel(channel);
+            using var response = await Http.GetAsync(ReleasesListUrl).ConfigureAwait(false);
+            if (response.StatusCode == (HttpStatusCode)429 ||
+                (response.StatusCode == HttpStatusCode.Forbidden &&
+                 response.Headers.TryGetValues("X-RateLimit-Remaining", out var rem) &&
+                 string.Equals(string.Join("", rem), "0", StringComparison.Ordinal)))
+            {
+                int waitMinutes = 15;
+                if (response.Headers.TryGetValues("X-RateLimit-Reset", out var resetVals) &&
+                    long.TryParse(string.Join("", resetVals), out long epoch))
+                {
+                    var resetUtc = DateTimeOffset.FromUnixTimeSeconds(epoch).UtcDateTime;
+                    int diff = (int)Math.Ceiling((resetUtc - DateTime.UtcNow).TotalMinutes);
+                    if (diff > 0)
+                    {
+                        waitMinutes = diff;
+                    }
+                }
+
+                throw new UpdateRateLimitException(waitMinutes);
+            }
+
             if (!response.IsSuccessStatusCode)
             {
                 throw new InvalidOperationException(
@@ -95,87 +191,228 @@ namespace CryoUtils.Services
 
             string json = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
             using var document = JsonDocument.Parse(json);
-            var root = document.RootElement;
-
-            string tag = root.TryGetProperty("tag_name", out var tagProperty)
-                ? tagProperty.GetString() ?? ""
-                : "";
-            string normalized = tag.Trim().TrimStart('v', 'V');
-            if (!Version.TryParse(normalized, out var version))
-            {
-                throw new InvalidOperationException("Release tag is not a version.");
-            }
-
-            var current = Version.TryParse(CurrentVersion, out var parsedCurrent)
-                ? parsedCurrent
-                : new Version(0, 0);
-            if (version <= current)
+            if (document.RootElement.ValueKind != JsonValueKind.Array ||
+                document.RootElement.GetArrayLength() == 0)
             {
                 return null;
             }
 
-            string assetName = "";
-            string assetUrl = "";
-            string checksumName = "";
-            string checksumUrl = "";
-            if (root.TryGetProperty("assets", out var assets) &&
-                assets.ValueKind == JsonValueKind.Array)
+            var selected = SelectReleaseForChannel(document.RootElement, normalizedChannel);
+            if (selected == null)
             {
-                var candidates = new List<(string Name, string Url)>();
-                foreach (var asset in assets.EnumerateArray())
+                return null;
+            }
+
+            if (!IsNewer(selected.VersionString, CurrentVersion))
+            {
+                return null;
+            }
+
+            return selected;
+        }
+
+        internal static UpdateInfo? SelectReleaseForChannel(JsonElement releasesArray, string channel)
+        {
+            if (releasesArray.ValueKind != JsonValueKind.Array)
+            {
+                return null;
+            }
+
+            bool allowPreview = NormalizeChannel(channel) == "Preview";
+            UpdateInfo? best = null;
+
+            foreach (var root in releasesArray.EnumerateArray())
+            {
+                if (root.TryGetProperty("draft", out var draftProp) &&
+                    draftProp.ValueKind == JsonValueKind.True)
                 {
-                    string name = asset.TryGetProperty("name", out var nameProperty)
-                        ? nameProperty.GetString() ?? ""
-                        : "";
-                    string url = asset.TryGetProperty("browser_download_url", out var urlProperty)
-                        ? urlProperty.GetString() ?? ""
-                        : "";
-                    if (!string.IsNullOrEmpty(url))
+                    continue;
+                }
+
+                bool isPrerelease = root.TryGetProperty("prerelease", out var preProp) &&
+                                    preProp.ValueKind == JsonValueKind.True;
+                if (isPrerelease && !allowPreview)
+                {
+                    continue;
+                }
+
+                string tag = root.TryGetProperty("tag_name", out var tagProperty)
+                    ? tagProperty.GetString() ?? ""
+                    : "";
+                if (!TryParseSemVer(tag, out var baseVersion, out int preNum))
+                {
+                    continue;
+                }
+
+                string normalizedVersion = tag.Trim().TrimStart('v', 'V');
+                string assetName = "";
+                string assetUrl = "";
+                string checksumName = "";
+                string checksumUrl = "";
+                if (root.TryGetProperty("assets", out var assets) &&
+                    assets.ValueKind == JsonValueKind.Array)
+                {
+                    var candidates = new List<(string Name, string Url)>();
+                    foreach (var asset in assets.EnumerateArray())
                     {
-                        candidates.Add((name, url));
+                        string name = asset.TryGetProperty("name", out var nameProperty)
+                            ? nameProperty.GetString() ?? ""
+                            : "";
+                        string url = asset.TryGetProperty("browser_download_url", out var urlProperty)
+                            ? urlProperty.GetString() ?? ""
+                            : "";
+                        if (!string.IsNullOrEmpty(url))
+                        {
+                            candidates.Add((name, url));
+                        }
+                    }
+
+                    (assetName, assetUrl) = SelectPreferredAsset(
+                        candidates,
+                        IsSelfContainedInstallation(AppContext.BaseDirectory));
+                    if (!string.IsNullOrEmpty(assetName))
+                    {
+                        (checksumName, checksumUrl) = SelectChecksumAsset(candidates, assetName);
                     }
                 }
 
-                (assetName, assetUrl) = SelectPreferredAsset(
-                    candidates,
-                    IsSelfContainedInstallation(AppContext.BaseDirectory));
-                if (!string.IsNullOrEmpty(assetName))
+                DateTime published = DateTime.MinValue;
+                if (root.TryGetProperty("published_at", out var publishedProperty) &&
+                    DateTime.TryParse(publishedProperty.GetString(), out var parsedPublished))
                 {
-                    (checksumName, checksumUrl) = SelectChecksumAsset(candidates, assetName);
+                    published = parsedPublished.ToLocalTime();
+                }
+
+                var info = new UpdateInfo
+                {
+                    Version = baseVersion,
+                    VersionString = normalizedVersion,
+                    Tag = tag,
+                    Name = root.TryGetProperty("name", out var nameElem)
+                        ? nameElem.GetString() ?? tag
+                        : tag,
+                    Notes = root.TryGetProperty("body", out var bodyElem)
+                        ? bodyElem.GetString() ?? ""
+                        : "",
+                    ReleaseUrl = root.TryGetProperty("html_url", out var htmlElem)
+                        ? htmlElem.GetString() ?? ""
+                        : "",
+                    AssetName = assetName,
+                    AssetUrl = assetUrl,
+                    ChecksumName = checksumName,
+                    ChecksumUrl = checksumUrl,
+                    IsPrerelease = isPrerelease || preNum >= 0,
+                    PublishedAt = published
+                };
+
+                if (best == null || IsNewer(info.VersionString, best.VersionString))
+                {
+                    best = info;
                 }
             }
 
-            DateTime published = DateTime.MinValue;
-            if (root.TryGetProperty("published_at", out var publishedProperty) &&
-                DateTime.TryParse(publishedProperty.GetString(), out var parsedPublished))
+            return best;
+        }
+
+        internal static bool IsNewer(string candidate, string current)
+        {
+            if (!TryParseSemVer(candidate, out var candVer, out int candPre) ||
+                !TryParseSemVer(current, out var currVer, out int currPre))
             {
-                published = parsedPublished.ToLocalTime();
+                return false;
             }
 
-            return new UpdateInfo
+            int cmp = candVer.CompareTo(currVer);
+            if (cmp != 0)
             {
-                Version = version,
-                Tag = tag,
-                Name = root.TryGetProperty("name", out var nameElem)
-                    ? nameElem.GetString() ?? tag
-                    : tag,
-                Notes = root.TryGetProperty("body", out var bodyElem)
-                    ? bodyElem.GetString() ?? ""
-                    : "",
-                ReleaseUrl = root.TryGetProperty("html_url", out var htmlElem)
-                    ? htmlElem.GetString() ?? ""
-                    : "",
-                AssetName = assetName,
-                AssetUrl = assetUrl,
-                ChecksumName = checksumName,
-                ChecksumUrl = checksumUrl,
-                PublishedAt = published
-            };
+                return cmp > 0;
+            }
+
+            // Stable (-1) is newer than prerelease (>=0) for the same base version.
+            if (candPre < 0 && currPre >= 0) return true;
+            if (candPre >= 0 && currPre < 0) return false;
+            return candPre > currPre;
+        }
+
+        private static bool TryParseSemVer(string raw, out Version version, out int previewNumber)
+        {
+            version = new Version(0, 0, 0);
+            previewNumber = -1;
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return false;
+            }
+
+            string clean = raw.Trim().TrimStart('v', 'V');
+            int dash = clean.IndexOf('-');
+            string core = dash >= 0 ? clean[..dash] : clean;
+            string[] parts = core.Split('.');
+            if (parts.Length != 3 ||
+                !int.TryParse(parts[0], out int major) ||
+                !int.TryParse(parts[1], out int minor) ||
+                !int.TryParse(parts[2], out int patch) ||
+                major < 0 || minor < 0 || patch < 0)
+            {
+                return false;
+            }
+
+            version = new Version(major, minor, patch);
+            if (dash >= 0)
+            {
+                string suffix = clean[(dash + 1)..];
+                int dot = suffix.LastIndexOf('.');
+                previewNumber = dot >= 0 && int.TryParse(suffix[(dot + 1)..], out int n) ? n : 0;
+            }
+
+            return true;
+        }
+
+        internal static bool CanRunIdleAutoUpdate(AutoUpdateIdleConditions c) =>
+            c.AutomaticUpdateChecks &&
+            c.AutoInstallUpdates &&
+            !c.IsRecordingActive &&
+            !c.IsOverlayOpen &&
+            !c.IsReplayBusy &&
+            !c.IsInteractiveUiOpen &&
+            !c.IsCriticalLowBattery;
+
+        internal static bool IsSafeRelativePath(string relativePath)
+        {
+            if (string.IsNullOrWhiteSpace(relativePath) ||
+                Path.IsPathRooted(relativePath) ||
+                relativePath.Contains(':'))
+            {
+                return false;
+            }
+
+            string[] segments = relativePath.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+            if (segments.Length == 0)
+            {
+                return false;
+            }
+
+            foreach (string seg in segments)
+            {
+                if (seg == "." || seg == "..")
+                {
+                    return false;
+                }
+
+                string stem = Path.GetFileNameWithoutExtension(seg).ToUpperInvariant();
+                if (stem is "CON" or "PRN" or "AUX" or "NUL" ||
+                    (stem.Length == 4 && (stem.StartsWith("COM") || stem.StartsWith("LPT")) && char.IsDigit(stem[3])))
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         public static async Task<string> DownloadAsync(
             UpdateInfo info,
-            IProgress<double>? progress = null)
+            IProgress<double>? progress = null,
+            CancellationToken cancellationToken = default)
         {
             if (!info.HasAsset)
             {
@@ -187,46 +424,75 @@ namespace CryoUtils.Services
                     LocalizationService.Get("Update_ChecksumMissing"));
             }
 
-            string folder = Path.Combine(Path.GetTempPath(), "CryoUtils", "update");
+            string folder = DownloadCacheFolder;
             Directory.CreateDirectory(folder);
             string extension = Path.GetExtension(info.AssetName);
             if (string.IsNullOrEmpty(extension))
             {
                 extension = ".exe";
             }
-            string path = Path.Combine(folder, $"CryoUtils_{info.Version}{extension}");
+
+            string safeFile = $"CryoUtils_{info.Version}{extension}";
+            if (!IsSafeRelativePath(safeFile))
+            {
+                throw new InvalidOperationException("Invalid update filename.");
+            }
+
+            string path = Path.Combine(folder, safeFile);
 
             using var response = await Http.GetAsync(
                 info.AssetUrl,
-                HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
+                HttpCompletionOption.ResponseHeadersRead,
+                cancellationToken).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
             long total = response.Content.Headers.ContentLength ?? -1;
-            await using (var input = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
-            await using (var output = new FileStream(
-                path,
-                FileMode.Create,
-                FileAccess.Write,
-                FileShare.None,
-                81920,
-                true))
+            if (total > MaxDownloadBytes)
             {
-                var buffer = new byte[81920];
-                long received = 0;
-                int read;
-                while ((read = await input.ReadAsync(buffer).ConfigureAwait(false)) > 0)
+                throw new InvalidOperationException(LocalizationService.Get("Update_TooLarge"));
+            }
+
+            string? root = Path.GetPathRoot(folder);
+            if (!string.IsNullOrEmpty(root))
+            {
+                long required = (total > 0 ? total : 64L * 1024 * 1024) + MinFreeSpaceMarginBytes;
+                var drive = new DriveInfo(root);
+                if (drive.IsReady && drive.AvailableFreeSpace < required)
                 {
-                    await output.WriteAsync(buffer.AsMemory(0, read)).ConfigureAwait(false);
-                    received += read;
-                    if (total > 0)
-                    {
-                        progress?.Report(received / (double)total);
-                    }
+                    throw new InvalidOperationException(LocalizationService.Get("Update_NotEnoughSpace"));
                 }
             }
 
             try
             {
-                string checksumText = await Http.GetStringAsync(info.ChecksumUrl).ConfigureAwait(false);
+                await using (var input = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false))
+                await using (var output = new FileStream(
+                    path,
+                    FileMode.Create,
+                    FileAccess.Write,
+                    FileShare.None,
+                    81920,
+                    true))
+                {
+                    var buffer = new byte[81920];
+                    long received = 0;
+                    int read;
+                    while ((read = await input.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+                    {
+                        received += read;
+                        if (received > MaxDownloadBytes)
+                        {
+                            throw new InvalidOperationException(LocalizationService.Get("Update_TooLarge"));
+                        }
+
+                        await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                        if (total > 0)
+                        {
+                            progress?.Report(received / (double)total);
+                        }
+                    }
+                }
+
+                string checksumText = await Http.GetStringAsync(info.ChecksumUrl, cancellationToken).ConfigureAwait(false);
                 if (checksumText.Length > 64 * 1024)
                 {
                     throw new InvalidOperationException(
@@ -354,18 +620,8 @@ namespace CryoUtils.Services
             return true;
         }
 
-        public static void CreateBackup()
-        {
-            string exe = CurrentExePath;
-            if (!File.Exists(exe))
-            {
-                throw new InvalidOperationException("Current executable was not found.");
-            }
-
-            Directory.CreateDirectory(BackupFolder);
-            File.Copy(exe, BackupExePath, true);
-            File.WriteAllText(BackupVersionPath, CurrentVersion);
-        }
+        public static void CreateBackup() =>
+            UpdateBackupService.CreateVerifiedBackup(CurrentExePath, CurrentVersion);
 
         public static void DeleteBackup()
         {
@@ -375,8 +631,12 @@ namespace CryoUtils.Services
             }
         }
 
-        public static void ApplyUpdate(string installerPath)
+        public static void ApplyUpdate(string installerPath, string? targetVersion = null)
         {
+            string? updateId = !string.IsNullOrWhiteSpace(targetVersion)
+                ? UpdateCompletionService.RecordPending(CurrentVersion, targetVersion)
+                : null;
+
             string exe = CurrentExePath;
             string scriptPath = Path.Combine(
                 Path.GetTempPath(),
@@ -394,6 +654,10 @@ namespace CryoUtils.Services
                     : $"start \"\" /wait \"{installerPath}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART")
                 : $"copy /Y \"{installerPath}\" \"{exe}\" >nul";
 
+            string launchArgs = string.IsNullOrEmpty(updateId)
+                ? ""
+                : $" --mark-update-applied {updateId}";
+
             string script =
                 "@echo off\r\n" +
                 "timeout /t 2 /nobreak >nul\r\n" +
@@ -404,7 +668,7 @@ namespace CryoUtils.Services
                 "  goto wait\r\n" +
                 ")\r\n" +
                 applyLine + "\r\n" +
-                $"start \"\" \"{exe}\"\r\n" +
+                $"if errorlevel 1 (\r\n  start \"\" \"{exe}\"\r\n) else (\r\n  start \"\" \"{exe}\"{launchArgs}\r\n)\r\n" +
                 "del \"%~f0\"\r\n";
 
             File.WriteAllText(scriptPath, script);
@@ -423,7 +687,12 @@ namespace CryoUtils.Services
         {
             if (!File.Exists(BackupExePath))
             {
-                throw new InvalidOperationException("No rollback backup was found.");
+                throw new InvalidOperationException(LocalizationService.Get("Update_BackupMissing"));
+            }
+
+            if (!UpdateBackupService.VerifyBackup())
+            {
+                throw new InvalidOperationException(LocalizationService.Get("Update_BackupTampered"));
             }
 
             string exe = CurrentExePath;

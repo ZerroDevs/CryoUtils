@@ -61,7 +61,11 @@ namespace CryoUtils.Views.Tabs
                 ChkContextMenu.IsChecked = settings.ContextMenuEnabled;
                 TxtSavedLimit.Text = Math.Clamp(settings.SavedCapturesLimit, 0, 10000).ToString(CultureInfo.InvariantCulture);
                 ChkAutoUpdates.IsChecked = settings.AutomaticUpdateChecks;
+                ChkAutoInstallUpdates.IsChecked = settings.AutoInstallUpdates;
                 ChkSaveRollback.IsChecked = settings.SaveRollbackOnUpdate;
+                MainTabHelpers.SelectTag(
+                    CmbUpdateChannel,
+                    UpdaterService.NormalizeChannel(settings.UpdateChannel));
             }
             finally
             {
@@ -70,21 +74,16 @@ namespace CryoUtils.Views.Tabs
 
             string version = $"v{UpdaterService.CurrentVersion}";
             TxtAboutVersion.Text = LocalizationService.Format("About_Version", version);
-            TxtLastChecked.Text = SettingsService.Instance.Current.LastUpdateCheckUtc is DateTime checkedUtc
-                ? checkedUtc.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)
-                : LocalizationService.Get("About_Never");
-            if (!string.IsNullOrEmpty(SettingsService.Instance.Current.LastUpdateVersion) &&
-                SettingsService.Instance.Current.LastUpdateOutcome == "available")
-            {
-                TxtUpdateStatus.Text = LocalizationService.Format(
-                    "About_UpdateAvailable",
-                    SettingsService.Instance.Current.LastUpdateVersion);
-            }
+            _availableUpdate = App.CurrentApp?.AvailableUpdate;
+            RefreshUpdateStatusUi();
             RefreshRollbackUi();
+            RefreshDownloadCacheUi();
             RefreshStartupAdminUi();
             ApplyScreenshotOnlyUi();
             _ = RefreshHealthSummaryAsync();
         }
+
+        public void BringUpdatesIntoView() => TxtUpdatesSection?.BringIntoView();
 
         private async Task RefreshHealthSummaryAsync()
         {
@@ -264,7 +263,9 @@ namespace CryoUtils.Views.Tabs
             settings.PinnedBorderSound = ChkPinnedSound.IsChecked == true;
             settings.ContextMenuEnabled = ChkContextMenu.IsChecked == true;
             settings.AutomaticUpdateChecks = ChkAutoUpdates.IsChecked == true;
+            settings.AutoInstallUpdates = ChkAutoInstallUpdates.IsChecked == true;
             settings.SaveRollbackOnUpdate = ChkSaveRollback.IsChecked == true;
+            settings.UpdateChannel = MainTabHelpers.SelectedTag(CmbUpdateChannel) ?? "Stable";
 
             SettingsService.Instance.Save();
             TopmostService.Instance.ApplySettings();
@@ -403,6 +404,63 @@ namespace CryoUtils.Views.Tabs
             catch { }
         }
 
+        private System.Threading.CancellationTokenSource? _downloadCts;
+
+        private void CmbUpdateChannel_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_loading) return;
+            var settings = SettingsService.Instance.Current;
+            settings.UpdateChannel = MainTabHelpers.SelectedTag(CmbUpdateChannel) ?? "Stable";
+            SettingsService.Instance.Save();
+        }
+
+        private void RefreshUpdateStatusUi()
+        {
+            var status = UpdateStatusService.Instance;
+            TxtLastChecked.Text = status.LastCheckedUtc is DateTime checkedUtc
+                ? checkedUtc.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)
+                : LocalizationService.Get("About_Never");
+
+            if (_availableUpdate != null)
+            {
+                TxtUpdateStatus.Text = LocalizationService.Format("About_UpdateAvailable", _availableUpdate.VersionString);
+                BtnDownloadUpdate.Visibility = Visibility.Visible;
+                BtnDownloadUpdate.IsEnabled = _availableUpdate.HasAsset;
+                if (!string.IsNullOrWhiteSpace(_availableUpdate.Notes))
+                {
+                    TxtUpdateNotes.Text = _availableUpdate.Notes;
+                    UpdateNotesPanel.Visibility = Visibility.Visible;
+                }
+                return;
+            }
+
+            TxtUpdateStatus.Text = status.Outcome switch
+            {
+                UpdateCheckOutcome.UpToDate => LocalizationService.Get("About_UpToDate"),
+                UpdateCheckOutcome.Available when !string.IsNullOrEmpty(status.Version) =>
+                    LocalizationService.Format("About_UpdateAvailable", status.Version),
+                UpdateCheckOutcome.RateLimited when !string.IsNullOrEmpty(status.Detail) => status.Detail,
+                UpdateCheckOutcome.Failed => LocalizationService.Get("About_CheckFailed"),
+                _ => LocalizationService.Get("About_Never")
+            };
+        }
+
+        private void RefreshDownloadCacheUi()
+        {
+            long bytes = UpdaterService.GetDownloadCacheBytes();
+            BtnClearUpdateCache.Visibility = bytes > 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private void BtnClearUpdateCache_Click(object sender, RoutedEventArgs e)
+        {
+            UpdaterService.ClearDownloadCache();
+            RefreshDownloadCacheUi();
+            App.CurrentApp?.ShowToast(LocalizationService.Get("Settings_CacheCleared"));
+        }
+
+        private void BtnCancelUpdate_Click(object sender, RoutedEventArgs e) =>
+            _downloadCts?.Cancel();
+
         private async void BtnCheckUpdates_Click(object sender, RoutedEventArgs e) =>
             await CheckForUpdatesAsync(silent: false);
 
@@ -413,24 +471,21 @@ namespace CryoUtils.Views.Tabs
             BtnCheckUpdates.IsEnabled = false;
             if (!silent) TxtUpdateStatus.Text = LocalizationService.Get("About_Checking");
 
-            var settings = SettingsService.Instance.Current;
             try
             {
-                _availableUpdate = await UpdaterService.CheckAsync();
-                settings.LastUpdateCheckUtc = DateTime.UtcNow;
+                _availableUpdate = App.CurrentApp != null
+                    ? await App.CurrentApp.RunManualUpdateCheckAsync()
+                    : await UpdaterService.CheckAsync(SettingsService.Instance.Current.UpdateChannel);
+
                 if (_availableUpdate == null)
                 {
-                    settings.LastUpdateOutcome = "current";
-                    settings.LastUpdateVersion = UpdaterService.CurrentVersion;
                     TxtUpdateStatus.Text = LocalizationService.Get("About_UpToDate");
                     UpdateNotesPanel.Visibility = Visibility.Collapsed;
                     BtnDownloadUpdate.Visibility = Visibility.Collapsed;
                 }
                 else
                 {
-                    settings.LastUpdateOutcome = "available";
-                    settings.LastUpdateVersion = _availableUpdate.Version.ToString();
-                    TxtUpdateStatus.Text = LocalizationService.Format("About_UpdateAvailable", _availableUpdate.Version);
+                    TxtUpdateStatus.Text = LocalizationService.Format("About_UpdateAvailable", _availableUpdate.VersionString);
                     TxtUpdateNotes.Text = string.IsNullOrWhiteSpace(_availableUpdate.Notes)
                         ? LocalizationService.Get("About_WhatsNew")
                         : _availableUpdate.Notes;
@@ -438,24 +493,26 @@ namespace CryoUtils.Views.Tabs
                     BtnDownloadUpdate.Visibility = Visibility.Visible;
                     BtnDownloadUpdate.IsEnabled = _availableUpdate.HasAsset;
                     if (!_availableUpdate.HasAsset) TxtUpdateStatus.Text = LocalizationService.Get("Update_NoAsset");
-                    if (silent) App.CurrentApp?.ShowToast(LocalizationService.Format("About_UpdateAvailable", _availableUpdate.Version));
+                    if (silent) App.CurrentApp?.ShowToast(LocalizationService.Format("About_UpdateAvailable", _availableUpdate.VersionString));
                 }
-                SettingsService.Instance.SaveWithoutNotification();
+            }
+            catch (UpdateRateLimitException ex)
+            {
+                TxtUpdateStatus.Text = ex.Message;
             }
             catch
             {
-                settings.LastUpdateOutcome = "failed";
                 TxtUpdateStatus.Text = LocalizationService.Get("About_CheckFailed");
-                SettingsService.Instance.SaveWithoutNotification();
             }
             finally
             {
-                TxtLastChecked.Text = settings.LastUpdateCheckUtc is DateTime checkedUtc
+                TxtLastChecked.Text = UpdateStatusService.Instance.LastCheckedUtc is DateTime checkedUtc
                     ? checkedUtc.ToLocalTime().ToString("g", CultureInfo.CurrentCulture)
                     : LocalizationService.Get("About_Never");
                 BtnCheckUpdates.IsEnabled = true;
                 _searchingUpdates = false;
                 RefreshRollbackUi();
+                RefreshDownloadCacheUi();
                 MemoryTrimService.ScheduleTrim(600);
             }
         }
@@ -472,8 +529,8 @@ namespace CryoUtils.Views.Tabs
                 return;
             }
             var confirm = owner != null
-                ? MessageBox.Show(owner, LocalizationService.Format("About_DownloadConfirm", info.Version), LocalizationService.Get("About_Download"), MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No)
-                : MessageBox.Show(LocalizationService.Format("About_DownloadConfirm", info.Version), LocalizationService.Get("About_Download"), MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No);
+                ? MessageBox.Show(owner, LocalizationService.Format("About_DownloadConfirm", info.VersionString), LocalizationService.Get("About_Download"), MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No)
+                : MessageBox.Show(LocalizationService.Format("About_DownloadConfirm", info.VersionString), LocalizationService.Get("About_Download"), MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No);
             if (confirm != MessageBoxResult.Yes) return;
 
             if (SettingsService.Instance.Current.SaveRollbackOnUpdate)
@@ -487,8 +544,11 @@ namespace CryoUtils.Views.Tabs
             }
 
             _downloadingUpdate = true;
+            _downloadCts?.Dispose();
+            _downloadCts = new System.Threading.CancellationTokenSource();
             BtnDownloadUpdate.IsEnabled = false;
             BtnCheckUpdates.IsEnabled = false;
+            BtnCancelUpdate.Visibility = Visibility.Visible;
             UpdateProgress.Visibility = Visibility.Visible;
             UpdateProgress.Value = 0;
             try
@@ -498,18 +558,28 @@ namespace CryoUtils.Views.Tabs
                     UpdateProgress.Value = Math.Clamp(value * 100, 0, 100);
                     TxtUpdateStatus.Text = LocalizationService.Format("About_Downloading", (int)Math.Round(value * 100));
                 });
-                string installer = await UpdaterService.DownloadAsync(info, progress);
+                string installer = await UpdaterService.DownloadAsync(info, progress, _downloadCts.Token);
                 TxtUpdateStatus.Text = LocalizationService.Get("Update_Ready");
-                UpdaterService.ApplyUpdate(installer);
+                UpdaterService.ApplyUpdate(installer, info.VersionString);
+            }
+            catch (OperationCanceledException)
+            {
+                TxtUpdateStatus.Text = LocalizationService.Get("Settings_UpdateCancelled");
             }
             catch (Exception ex)
             {
                 TxtUpdateStatus.Text = LocalizationService.Get("Update_InstallFailed");
                 if (owner != null) MessageBox.Show(owner, LocalizationService.Format("Error_Body", ex.Message), LocalizationService.Get("Error_Title"), MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            finally
+            {
+                BtnCancelUpdate.Visibility = Visibility.Collapsed;
                 BtnDownloadUpdate.IsEnabled = true;
                 BtnCheckUpdates.IsEnabled = true;
                 _downloadingUpdate = false;
                 UpdateProgress.Visibility = Visibility.Collapsed;
+                RefreshDownloadCacheUi();
+                RefreshRollbackUi();
             }
         }
 
