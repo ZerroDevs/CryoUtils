@@ -76,7 +76,7 @@ Name: "{autodesktop}\CryoUtils"; Filename: "{app}\CryoUtils.exe"; Tasks: desktop
 
 [Run]
 Filename: "{sys}\compact.exe"; Parameters: "/c /s:""{app}"" /i /q"; Flags: runhidden waituntilterminated skipifdoesntexist
-Filename: "{app}\CryoUtils.exe"; Description: "{cm:LaunchProgram,CryoUtils}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\CryoUtils.exe"; Description: "{cm:LaunchProgram,CryoUtils}"; Flags: nowait postinstall skipifsilent shellexec
 
 [UninstallRun]
 Filename: "{app}\CryoUtils.exe"; Parameters: "--uninstall-cleanup"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "RemoveCryoContextMenu"
