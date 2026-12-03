@@ -432,7 +432,9 @@ namespace CryoUtils.Services
                 extension = ".exe";
             }
 
-            string safeFile = $"CryoUtils_{info.Version}{extension}";
+            string safeFile = !string.IsNullOrWhiteSpace(info.AssetName)
+                ? Path.GetFileName(info.AssetName)
+                : $"CryoUtils-Setup-{info.Version}{extension}";
             if (!IsSafeRelativePath(safeFile))
             {
                 throw new InvalidOperationException("Invalid update filename.");
@@ -647,11 +649,12 @@ namespace CryoUtils.Services
             string fileName = Path.GetFileName(installerPath);
             bool setupPackage = installerPath.EndsWith(".msi", StringComparison.OrdinalIgnoreCase) ||
                 fileName.Contains("setup", StringComparison.OrdinalIgnoreCase) ||
-                fileName.Contains("install", StringComparison.OrdinalIgnoreCase);
+                fileName.Contains("install", StringComparison.OrdinalIgnoreCase) ||
+                installerPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
             string applyLine = setupPackage
                 ? (installerPath.EndsWith(".msi", StringComparison.OrdinalIgnoreCase)
                     ? $"start \"\" /wait msiexec /i \"{installerPath}\" /qn /norestart"
-                    : $"start \"\" /wait \"{installerPath}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART")
+                    : $"start \"\" /wait \"{installerPath}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS")
                 : $"copy /Y \"{installerPath}\" \"{exe}\" >nul";
 
             string launchArgs = string.IsNullOrEmpty(updateId)
@@ -667,6 +670,8 @@ namespace CryoUtils.Services
                 "  timeout /t 1 /nobreak >nul\r\n" +
                 "  goto wait\r\n" +
                 ")\r\n" +
+                "taskkill /F /IM CryoUtils.exe >nul 2>&1\r\n" +
+                "timeout /t 1 /nobreak >nul\r\n" +
                 applyLine + "\r\n" +
                 $"if errorlevel 1 (\r\n  start \"\" \"{exe}\"\r\n) else (\r\n  start \"\" \"{exe}\"{launchArgs}\r\n)\r\n" +
                 "del \"%~f0\"\r\n";

@@ -345,6 +345,10 @@ namespace CryoUtils
                 _dashboard.PlayTrayRevealAnimation(animateReveal);
             }
             ScheduleAutomaticUpdateCheck();
+            if (!wasVisible)
+            {
+                TryRunAutomaticUpdateCheck(TimeSpan.FromSeconds(30));
+            }
             if (_dashboard.WindowState == WindowState.Minimized)
             {
                 _dashboard.WindowState = WindowState.Normal;
