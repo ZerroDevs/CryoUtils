@@ -21,6 +21,7 @@ namespace CryoUtils.Services
         public const int LiveDrawHotkeyId = 9208;
         public const int RepeatLastRegionHotkeyId = 9209;
         public const int ActiveWindowSnapHotkeyId = 9210;
+        public const int RecordHotkeyId = 9211;
 
         private readonly Dictionary<int, Registration> _registrations = new();
         private HotkeyMessageWindow? _window;

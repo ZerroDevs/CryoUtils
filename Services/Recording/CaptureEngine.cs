@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -27,8 +28,10 @@ namespace CryoUtils.Services.Recording
     internal sealed class WgcCaptureEngine : ICaptureEngine
     {
         private readonly IntPtr _monitor;
+        private readonly IntPtr _windowHandle;
         private readonly NativeMethods.RECT _monitorBounds;
         private readonly Int32Rect _region;
+        private readonly bool _hideBorder;
         private const int FramePoolBufferCount = 4;
         private const int FrameQueueCapacity = 4;
         private readonly SemaphoreSlim _copyGate = new(1, 1);
@@ -37,9 +40,12 @@ namespace CryoUtils.Services.Recording
         private IntPtr _framePool;
         private IntPtr _session;
         private IntPtr _device;
+        private IntPtr _rawD3dDevice;
         private WinRtBridge.AgileTypedEventHandler? _frameHandler;
         private long _frameToken;
         private D3D11Readback? _readback;
+        private int _captureWidth;
+        private int _captureHeight;
         private bool _running;
         private volatile bool _paused;
         private int _dropped;
@@ -49,15 +55,27 @@ namespace CryoUtils.Services.Recording
         internal long LastTotalTicks { get; private set; }
 
         public event Action<byte[], int, int>? FrameArrived;
+        public event Action<IntPtr, int, int>? SurfaceArrived;
         public bool IsRunning => _running;
         public bool IsUsingWgc => true;
+        public bool DirectGpuMode { get; set; }
+        public IntPtr RawD3D11Device => _rawD3dDevice;
+        public int CaptureWidth => _captureWidth;
+        public int CaptureHeight => _captureHeight;
         public int DroppedFrames => Volatile.Read(ref _dropped);
 
-        public WgcCaptureEngine(IntPtr monitor, NativeMethods.RECT monitorBounds, Int32Rect region)
+        public WgcCaptureEngine(
+            IntPtr monitor,
+            NativeMethods.RECT monitorBounds,
+            Int32Rect region,
+            IntPtr windowHandle = default,
+            bool hideBorder = true)
         {
             _monitor = monitor;
             _monitorBounds = monitorBounds;
             _region = region;
+            _windowHandle = windowHandle;
+            _hideBorder = hideBorder;
         }
 
         public void Start()
@@ -75,23 +93,28 @@ namespace CryoUtils.Services.Recording
             };
             _worker.Start();
 
-            IntPtr item = WinRtBridge.CreateCaptureItemForMonitor(_monitor, out var size);
+            IntPtr item = _windowHandle != IntPtr.Zero
+                ? WinRtBridge.CreateCaptureItemForWindow(_windowHandle, out var size)
+                : WinRtBridge.CreateCaptureItemForMonitor(_monitor, out size);
             try
             {
                 if (size.Width <= 0 || size.Height <= 0)
                 {
                     size = new WinRtBridge.SizeInt32
                     {
-                        Width = Math.Max(1, _monitorBounds.Width),
-                        Height = Math.Max(1, _monitorBounds.Height)
+                        Width = Math.Max(1, _windowHandle != IntPtr.Zero ? _region.Width : _monitorBounds.Width),
+                        Height = Math.Max(1, _windowHandle != IntPtr.Zero ? _region.Height : _monitorBounds.Height)
                     };
                 }
 
+                _captureWidth = size.Width;
+                _captureHeight = size.Height;
                 var device = CreateDevice(size.Width, size.Height);
                 _device = device.DevicePtr;
+                _rawD3dDevice = device.RawD3dDevice;
                 _readback = device.Readback;
                 _framePool = WinRtBridge.CreateFreeThreadedFramePool(_device, FramePoolBufferCount, size);
-                _session = WinRtBridge.CreateCaptureSession(_framePool, item);
+                _session = WinRtBridge.CreateCaptureSession(_framePool, item, hideBorder: _hideBorder, includeCursor: true);
                 _frameHandler = new WinRtBridge.AgileTypedEventHandler(OnFrameArrived);
                 _frameToken = WinRtBridge.AddFrameArrivedHandler(_framePool, _frameHandler.ComPointer);
                 _running = true;
@@ -142,6 +165,19 @@ namespace CryoUtils.Services.Recording
                     return;
                 }
 
+                if (DirectGpuMode && SurfaceArrived != null && D3D11Readback.TryGetTexture2D(surface, out IntPtr tex))
+                {
+                    try
+                    {
+                        SurfaceArrived.Invoke(tex, _captureWidth, _captureHeight);
+                    }
+                    finally
+                    {
+                        Marshal.Release(tex);
+                    }
+                    return;
+                }
+
                 if (_readback != null)
                 {
                     long readStarted = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -153,7 +189,7 @@ namespace CryoUtils.Services.Recording
                     LastReadTicks = System.Diagnostics.Stopwatch.GetTimestamp() - readStarted;
                     if (read)
                     {
-                        EnqueuePixels(gpuPixels, gpuWidth, gpuHeight);
+                        EnqueuePixels(gpuPixels, gpuWidth, gpuHeight, isPooled: true);
                         return;
                     }
                 }
@@ -161,7 +197,7 @@ namespace CryoUtils.Services.Recording
                 var fallback = await WinRtBridge.ReadSurfaceFallbackAsync(surface).ConfigureAwait(false);
                 if (fallback.HasValue)
                 {
-                    EnqueuePixels(fallback.Value.Pixels, fallback.Value.Width, fallback.Value.Height);
+                    EnqueuePixels(fallback.Value.Pixels, fallback.Value.Width, fallback.Value.Height, isPooled: false);
                 }
             }
             catch
@@ -177,15 +213,16 @@ namespace CryoUtils.Services.Recording
             }
         }
 
-        private void EnqueuePixels(byte[] pixels, int width, int height)
+        private void EnqueuePixels(byte[] pixels, int width, int height, bool isPooled)
         {
             var queue = _frames;
             if (queue == null || !_running)
             {
+                if (isPooled) ArrayPool<byte>.Shared.Return(pixels);
                 return;
             }
 
-            var frame = new CaptureFrame(pixels, width, height);
+            var frame = new CaptureFrame(pixels, width, height, isPooled);
             if (queue.TryAdd(frame))
             {
                 return;
@@ -193,12 +230,14 @@ namespace CryoUtils.Services.Recording
 
             // Keep the newest frame when the encoder falls behind; the queue is
             // deliberately small so a slow consumer cannot add seconds of lag.
-            if (queue.TryTake(out _))
+            if (queue.TryTake(out var dropped))
             {
+                if (dropped.IsPooled) ArrayPool<byte>.Shared.Return(dropped.Pixels);
                 Interlocked.Increment(ref _dropped);
             }
             if (!queue.TryAdd(frame))
             {
+                if (isPooled) ArrayPool<byte>.Shared.Return(pixels);
                 Interlocked.Increment(ref _dropped);
             }
         }
@@ -215,18 +254,25 @@ namespace CryoUtils.Services.Recording
             {
                 foreach (var frame in queue.GetConsumingEnumerable())
                 {
-                    if (!_running || _paused)
-                    {
-                        continue;
-                    }
-
                     try
                     {
+                        if (!_running || _paused)
+                        {
+                            continue;
+                        }
+
                         PublishPixels(frame.Pixels, frame.Width, frame.Height);
                     }
                     catch
                     {
                         Interlocked.Increment(ref _dropped);
+                    }
+                    finally
+                    {
+                        if (frame.IsPooled)
+                        {
+                            ArrayPool<byte>.Shared.Return(frame.Pixels);
+                        }
                     }
                 }
             }
@@ -240,6 +286,12 @@ namespace CryoUtils.Services.Recording
 
         private void PublishPixels(byte[] pixels, int width, int height)
         {
+            if (_windowHandle != IntPtr.Zero)
+            {
+                FrameArrived?.Invoke(pixels, width, height);
+                return;
+            }
+
             int x = Math.Clamp(_region.X - _monitorBounds.Left, 0, Math.Max(0, width - 1));
             int y = Math.Clamp(_region.Y - _monitorBounds.Top, 0, Math.Max(0, height - 1));
             int cropWidth = Math.Clamp(_region.Width, 1, Math.Max(1, width - x));
@@ -250,14 +302,22 @@ namespace CryoUtils.Services.Recording
             }
             else
             {
-                var cropped = Crop(pixels, width, x, y, cropWidth, cropHeight);
-                FrameArrived?.Invoke(cropped, cropWidth, cropHeight);
+                int needed = cropWidth * cropHeight * 4;
+                byte[] cropped = ArrayPool<byte>.Shared.Rent(needed);
+                try
+                {
+                    CropInto(pixels, width, x, y, cropWidth, cropHeight, cropped);
+                    FrameArrived?.Invoke(cropped, cropWidth, cropHeight);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(cropped);
+                }
             }
         }
 
-        private static byte[] Crop(byte[] source, int sourceWidth, int x, int y, int width, int height)
+        private static void CropInto(byte[] source, int sourceWidth, int x, int y, int width, int height, byte[] destination)
         {
-            var result = new byte[width * height * 4];
             int sourceStride = sourceWidth * 4;
             int destinationStride = width * 4;
             for (int row = 0; row < height; row++)
@@ -265,15 +325,13 @@ namespace CryoUtils.Services.Recording
                 Buffer.BlockCopy(
                     source,
                     (y + row) * sourceStride + x * 4,
-                    result,
+                    destination,
                     row * destinationStride,
                     destinationStride);
             }
-
-            return result;
         }
 
-        private static (IntPtr DevicePtr, D3D11Readback? Readback) CreateDevice(
+        internal static (IntPtr DevicePtr, IntPtr RawD3dDevice, D3D11Readback? Readback) CreateDevice(
             int width,
             int height)
         {
@@ -311,7 +369,7 @@ namespace CryoUtils.Services.Recording
                 }
 
                 var readback = D3D11Readback.TryCreate(d3dDevice, context, width, height);
-                return (inspectable, readback);
+                return (inspectable, d3dDevice, readback);
             }
             finally
             {
@@ -322,10 +380,6 @@ namespace CryoUtils.Services.Recording
                 if (context != IntPtr.Zero)
                 {
                     Marshal.Release(context);
-                }
-                if (d3dDevice != IntPtr.Zero)
-                {
-                    Marshal.Release(d3dDevice);
                 }
             }
         }
@@ -354,9 +408,25 @@ namespace CryoUtils.Services.Recording
                 _readback?.Dispose();
                 _readback = null;
                 WinRtBridge.CloseAndRelease(ref _device);
+                if (_rawD3dDevice != IntPtr.Zero)
+                {
+                    Marshal.Release(_rawD3dDevice);
+                    _rawD3dDevice = IntPtr.Zero;
+                }
                 _worker?.Join(3000);
                 _worker = null;
-                _frames = null;
+                if (_frames != null)
+                {
+                    while (_frames.TryTake(out var leftover))
+                    {
+                        if (leftover.IsPooled)
+                        {
+                            ArrayPool<byte>.Shared.Return(leftover.Pixels);
+                        }
+                    }
+                    _frames.Dispose();
+                    _frames = null;
+                }
             }
             catch
             {
@@ -374,16 +444,18 @@ namespace CryoUtils.Services.Recording
 
         private sealed class CaptureFrame
         {
-            public CaptureFrame(byte[] pixels, int width, int height)
+            public CaptureFrame(byte[] pixels, int width, int height, bool isPooled)
             {
                 Pixels = pixels;
                 Width = width;
                 Height = height;
+                IsPooled = isPooled;
             }
 
             public byte[] Pixels { get; }
             public int Width { get; }
             public int Height { get; }
+            public bool IsPooled { get; }
         }
 
         [DllImport("d3d11.dll", ExactSpelling = true)]

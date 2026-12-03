@@ -43,6 +43,7 @@ namespace CryoUtils.Views.Tabs
                 ChkInstantCopy.IsChecked = settings.InstantCaptureCopy;
                 ChkCursorCoords.IsChecked = settings.ShowCursorCoordinates;
                 ChkCaptureCursor.IsChecked = settings.CaptureMouseCursor;
+                ChkUseWgcCapture.IsChecked = settings.UseWgcScreenshotEngine;
                 ChkCaptureSound.IsChecked = settings.CaptureSound;
                 ChkShowLoupe.IsChecked = settings.ShowCaptureLoupe;
                 ChkPrettyFrame.IsChecked = settings.PrettyFrameExport;
@@ -122,6 +123,83 @@ namespace CryoUtils.Views.Tabs
             {
                 CmbOcrLanguage.SelectedIndex = 0;
             }
+
+            PopulateInstallableOcrPacks();
+        }
+
+        private void PopulateInstallableOcrPacks()
+        {
+            if (CmbOcrInstallPack == null || RowOcrInstallPack == null)
+            {
+                return;
+            }
+
+            CmbOcrInstallPack.Items.Clear();
+            try
+            {
+                foreach (var pack in OcrService.GetInstallableLanguages())
+                {
+                    CmbOcrInstallPack.Items.Add(new ComboBoxItem
+                    {
+                        Content = pack.DisplayName,
+                        Tag = pack.Tag
+                    });
+                }
+            }
+            catch
+            {
+            }
+
+            bool any = CmbOcrInstallPack.Items.Count > 0;
+            RowOcrInstallPack.Visibility = any ? Visibility.Visible : Visibility.Collapsed;
+            if (any)
+            {
+                CmbOcrInstallPack.SelectedIndex = 0;
+            }
+        }
+
+        private async void BtnInstallOcrPack_Click(object sender, RoutedEventArgs e)
+        {
+            string? tag = MainTabHelpers.SelectedTag(CmbOcrInstallPack);
+            if (string.IsNullOrWhiteSpace(tag))
+            {
+                return;
+            }
+
+            BtnInstallOcrPack.IsEnabled = false;
+            CmbOcrInstallPack.IsEnabled = false;
+            BtnInstallOcrPack.Content = LocalizationService.Get("Capture_OcrInstalling");
+            try
+            {
+                var result = await OcrService.InstallWindowsOcrPackAsync(tag);
+                if (result.Success)
+                {
+                    _loading = true;
+                    try
+                    {
+                        PopulateOcrLanguages(SettingsService.Instance.Current.OcrLanguageTag);
+                    }
+                    finally
+                    {
+                        _loading = false;
+                    }
+                    App.CurrentApp?.ShowToast(LocalizationService.Format("Capture_OcrInstalled", tag));
+                }
+                else if (result.Cancelled)
+                {
+                    App.CurrentApp?.ShowToast(LocalizationService.Get("Capture_OcrInstallCancelled"));
+                }
+                else
+                {
+                    App.CurrentApp?.ShowToast(LocalizationService.Get("Capture_OcrInstallFailed"));
+                }
+            }
+            finally
+            {
+                BtnInstallOcrPack.Content = LocalizationService.Get("Capture_OcrInstallBtn");
+                BtnInstallOcrPack.IsEnabled = true;
+                CmbOcrInstallPack.IsEnabled = true;
+            }
         }
 
         public void UpdateContestedBanner()
@@ -148,7 +226,9 @@ namespace CryoUtils.Views.Tabs
             TxtRecorderSummary.Text = LocalizationService.Format(
                 "Rec_SummaryMp4",
                 settings.RecorderResolution,
-                settings.RecorderFps,
+                settings.RecorderFps <= 0
+                    ? LocalizationService.Get("Rec_FpsMatchScreen")
+                    : settings.RecorderFps,
                 settings.RecorderQuality,
                 settings.RecorderBitrateMbps > 0
                     ? $"{settings.RecorderBitrateMbps} Mbps"
@@ -170,6 +250,7 @@ namespace CryoUtils.Views.Tabs
             settings.InstantCaptureCopy = ChkInstantCopy.IsChecked == true;
             settings.ShowCursorCoordinates = ChkCursorCoords.IsChecked == true;
             settings.CaptureMouseCursor = ChkCaptureCursor.IsChecked == true;
+            settings.UseWgcScreenshotEngine = ChkUseWgcCapture.IsChecked == true;
             settings.CaptureSound = ChkCaptureSound.IsChecked == true;
             settings.ShowCaptureLoupe = ChkShowLoupe.IsChecked == true;
             settings.PrettyFrameExport = ChkPrettyFrame.IsChecked == true;

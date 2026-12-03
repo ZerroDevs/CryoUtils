@@ -30,11 +30,12 @@ namespace CryoUtils.Services.Recording
             bool includeSystem,
             bool includeMicrophone,
             string? systemDeviceId = null,
-            string? microphoneDeviceId = null)
+            string? microphoneDeviceId = null,
+            uint targetProcessId = 0)
         {
             if (includeSystem)
             {
-                _systemCapture = new WasapiCaptureService(loopback: true, systemDeviceId);
+                _systemCapture = new WasapiCaptureService(loopback: true, systemDeviceId, targetProcessId);
                 _systemCapture.SamplesAvailable += samples => Enqueue(_system, samples);
             }
 

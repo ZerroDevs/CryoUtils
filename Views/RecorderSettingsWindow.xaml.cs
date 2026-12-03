@@ -27,20 +27,26 @@ namespace CryoUtils.Views
             _loading = true;
             var settings = SettingsService.Instance.Current;
             SelectTag(CmbFormat, settings.RecorderFormat);
-            SelectTag(CmbFps, settings.RecorderFps >= 60 ? "60" : "30");
+            SelectTag(CmbFps, settings.RecorderFps <= 0 ? "0" : settings.RecorderFps.ToString(CultureInfo.InvariantCulture));
+            SelectTag(CmbCodec, settings.RecorderCodec);
+            SelectTag(CmbSourceMode, settings.RecorderSourceMode);
             SelectTag(CmbResolution, settings.RecorderResolution);
             SelectTag(CmbQuality, settings.RecorderQuality);
             SelectTag(CmbBitrateMode, settings.RecorderBitrateMbps > 0 ? "Custom" : "Auto");
             SldBitrate.Value = Math.Clamp(settings.RecorderBitrateMbps, 2, 60);
             SelectTag(CmbMaxLength, settings.MaxRecordingSeconds.ToString(CultureInfo.InvariantCulture));
+            SelectTag(CmbTargetSize, settings.RecorderTargetSizeMb.ToString(CultureInfo.InvariantCulture));
             ChkTrim.IsChecked = settings.RecorderTrimBeforeSave;
             ChkSystemAudio.IsChecked = settings.RecorderSystemAudio;
+            ChkAudioAppOnly.IsChecked = settings.RecorderAudioAppOnly;
             ChkMicrophone.IsChecked = settings.RecorderMicrophone;
             LoadAudioDevices();
             ChkCursor.IsChecked = settings.RecorderCursorHighlight;
             ChkClicks.IsChecked = settings.RecorderClickEffects;
             ChkKeystrokeHud.IsChecked = settings.RecorderKeystrokeHud;
             ChkWebcam.IsChecked = settings.RecorderWebcam;
+            ChkHideBorder.IsChecked = settings.RecorderHideBorder;
+            ChkShowHud.IsChecked = settings.RecorderShowHud;
             ChkReplay.IsChecked = settings.ReplayEnabled;
             SldReplayLength.Value = Math.Clamp(
                 settings.ReplaySeconds,
@@ -215,13 +221,21 @@ namespace CryoUtils.Views
                 : 4;
 
             settings.RecorderFormat = (CmbFormat.SelectedItem as ComboBoxItem)?.Tag as string ?? "MP4";
-            settings.RecorderFps = (CmbFps.SelectedItem as ComboBoxItem)?.Tag as string == "60" ? 60 : 30;
+            settings.RecorderFps = int.TryParse((CmbFps.SelectedItem as ComboBoxItem)?.Tag as string, out int parsedFps)
+                ? parsedFps
+                : 30;
+            settings.RecorderCodec = (CmbCodec.SelectedItem as ComboBoxItem)?.Tag as string ?? "H264";
+            settings.RecorderSourceMode = (CmbSourceMode.SelectedItem as ComboBoxItem)?.Tag as string ?? "Region";
             settings.RecorderResolution = (CmbResolution.SelectedItem as ComboBoxItem)?.Tag as string ?? "Source";
             settings.RecorderQuality = quality;
             settings.RecorderBitrateMbps = bitrate;
             settings.MaxRecordingSeconds = maxSeconds;
+            settings.RecorderTargetSizeMb = int.TryParse((CmbTargetSize.SelectedItem as ComboBoxItem)?.Tag as string, out int parsedTargetMb)
+                ? parsedTargetMb
+                : 0;
             settings.RecorderTrimBeforeSave = ChkTrim.IsChecked == true;
             settings.RecorderSystemAudio = ChkSystemAudio.IsChecked == true;
+            settings.RecorderAudioAppOnly = ChkAudioAppOnly.IsChecked == true;
             settings.RecorderMicrophone = ChkMicrophone.IsChecked == true;
             settings.RecorderSystemAudioDeviceId = SelectedDeviceId(CmbSystemAudioDevice);
             settings.RecorderMicrophoneDeviceId = SelectedDeviceId(CmbMicrophoneDevice);
@@ -229,6 +243,8 @@ namespace CryoUtils.Views
             settings.RecorderClickEffects = ChkClicks.IsChecked == true;
             settings.RecorderKeystrokeHud = ChkKeystrokeHud.IsChecked == true;
             settings.RecorderWebcam = ChkWebcam.IsChecked == true;
+            settings.RecorderHideBorder = ChkHideBorder.IsChecked == true;
+            settings.RecorderShowHud = ChkShowHud.IsChecked == true;
             settings.ReplayEnabled = ChkReplay.IsChecked == true;
             settings.ReplaySeconds = (int)Math.Round(SldReplayLength.Value);
             settings.ReplayMonitor = (CmbReplayMonitor.SelectedItem as ComboBoxItem)?.Tag as string ?? "Primary";

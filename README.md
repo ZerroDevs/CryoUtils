@@ -22,6 +22,7 @@ The current baseline is `0.0.102`. The application runs locally from the tray an
 - [Feature tour](#feature-tour)
 - [Capture and annotations](#capture-and-annotations)
 - [Windows Explorer context menus](#windows-explorer-context-menus)
+- [CLI & automation reference (CLI.md)](CLI.md)
 - [OCR](#ocr)
 - [Color picker](#color-picker)
 - [Image compressor](#image-compressor)

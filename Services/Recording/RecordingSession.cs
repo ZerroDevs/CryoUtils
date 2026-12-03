@@ -14,6 +14,7 @@ namespace CryoUtils.Services.Recording
     {
         private readonly Int32Rect _region;
         private readonly RecordingOptions _options;
+        private readonly IntPtr _windowHandle;
         private readonly Stopwatch _clock = new();
         private readonly object _gate = new();
         private ICaptureEngine? _engine;
@@ -69,10 +70,11 @@ namespace CryoUtils.Services.Recording
             }
         }
 
-        public RecordingSession(Int32Rect region, RecordingOptions options)
+        public RecordingSession(Int32Rect region, RecordingOptions options, IntPtr windowHandle = default)
         {
             _region = region;
             _options = options;
+            _windowHandle = windowHandle;
         }
 
         public void Start()
@@ -102,13 +104,51 @@ namespace CryoUtils.Services.Recording
 
             try
             {
+                bool wantsAudio = _options.RecordSystemAudio || _options.RecordMicrophone;
+                bool crossMonitor = _windowHandle == IntPtr.Zero && (
+                    _region.X < monitor.Bounds.Left ||
+                    _region.Y < monitor.Bounds.Top ||
+                    _region.X + _region.Width > monitor.Bounds.Right ||
+                    _region.Y + _region.Height > monitor.Bounds.Bottom);
+                bool overlaysOff = !_options.CursorHighlight && !_options.ClickEffects &&
+                                   !_options.KeystrokeHud && !_options.WebcamBubble;
+
+                WgcCaptureEngine? wgc = null;
+                if (!crossMonitor && monitor.Handle != IntPtr.Zero)
+                {
+                    wgc = new WgcCaptureEngine(monitor.Handle, monitor.Bounds, _region, _windowHandle, _options.HideBorder);
+                    try
+                    {
+                        wgc.Start();
+                    }
+                    catch (Exception ex)
+                    {
+                        wgc.Dispose();
+                        wgc = null;
+                        LastError = ex.Message;
+                    }
+                }
+
+                bool canTryDirectGpu = wgc != null &&
+                                       overlaysOff &&
+                                       wgc.RawD3D11Device != IntPtr.Zero &&
+                                       wgc.CaptureWidth == Width &&
+                                       wgc.CaptureHeight == Height &&
+                                       (_windowHandle != IntPtr.Zero ||
+                                        (_region.X == monitor.Bounds.Left &&
+                                         _region.Y == monitor.Bounds.Top &&
+                                         _region.Width == monitor.Bounds.Width &&
+                                         _region.Height == monitor.Bounds.Height));
+
                 _encoder = new MfEncoder(
                     _tempPath,
                     Width,
                     Height,
                     _options.NormalizedFps,
                     bitrate,
-                    _options.RecordSystemAudio || _options.RecordMicrophone);
+                    wantsAudio,
+                    _options.Codec,
+                    canTryDirectGpu ? wgc!.RawD3D11Device : IntPtr.Zero);
                 _cursor = new CursorEffectTracker(_options.KeystrokeHud);
                 _cursor.Start();
                 _clock.Start();
@@ -122,7 +162,7 @@ namespace CryoUtils.Services.Recording
                     _ = StartWebcamAsync();
                 }
 
-                if (_options.RecordSystemAudio || _options.RecordMicrophone)
+                if (wantsAudio)
                 {
                     if (!_encoder.HasAudio)
                     {
@@ -133,11 +173,18 @@ namespace CryoUtils.Services.Recording
                     }
                     else
                     {
+                        uint targetPid = 0;
+                        if (_options.AudioAppOnly && _windowHandle != IntPtr.Zero)
+                        {
+                            NativeMethods.GetWindowThreadProcessId(_windowHandle, out targetPid);
+                        }
+
                         _audio = new AudioMixer(
                             _options.RecordSystemAudio,
                             _options.RecordMicrophone,
                             _options.SystemAudioDeviceId,
-                            _options.MicrophoneDeviceId);
+                            _options.MicrophoneDeviceId,
+                            targetPid);
                         _audio.MixedSamples += OnAudio;
                         if (!_audio.Start())
                         {
@@ -147,7 +194,23 @@ namespace CryoUtils.Services.Recording
                     }
                 }
 
-                StartCapture(monitor);
+                if (wgc != null)
+                {
+                    if (_encoder.IsDirectGpuSurfaceActive)
+                    {
+                        wgc.DirectGpuMode = true;
+                        wgc.SurfaceArrived += OnSurface;
+                    }
+                    else
+                    {
+                        wgc.FrameArrived += OnFrame;
+                    }
+                    _engine = wgc;
+                }
+                else
+                {
+                    StartGdiFallback(crossMonitor);
+                }
             }
             catch
             {
@@ -179,31 +242,8 @@ namespace CryoUtils.Services.Recording
             }
         }
 
-        private void StartCapture(MonitorInfo monitor)
+        private void StartGdiFallback(bool crossMonitor)
         {
-            bool crossMonitor =
-                _region.X < monitor.Bounds.Left ||
-                _region.Y < monitor.Bounds.Top ||
-                _region.X + _region.Width > monitor.Bounds.Right ||
-                _region.Y + _region.Height > monitor.Bounds.Bottom;
-
-            if (!crossMonitor && monitor.Handle != IntPtr.Zero)
-            {
-                var wgc = new WgcCaptureEngine(monitor.Handle, monitor.Bounds, _region);
-                try
-                {
-                    wgc.FrameArrived += OnFrame;
-                    wgc.Start();
-                    _engine = wgc;
-                    return;
-                }
-                catch (Exception ex)
-                {
-                    wgc.Dispose();
-                    LastError = ex.Message;
-                }
-            }
-
             var gdi = new GdiCaptureEngine(_region, Math.Min(30, _options.NormalizedFps));
             gdi.FrameArrived += OnFrame;
             gdi.Start();
@@ -215,6 +255,30 @@ namespace CryoUtils.Services.Recording
             else
             {
                 StatusChanged?.Invoke(LocalizationService.Get("Rec_GdiFallback"));
+            }
+        }
+
+        private void OnSurface(IntPtr d3d11Texture2D, int width, int height)
+        {
+            if (_paused || _stopping || _encoder == null)
+            {
+                return;
+            }
+
+            try
+            {
+                long time = Elapsed.Ticks;
+                _encoder.WriteVideoSurface(d3d11Texture2D, time);
+                _frames++;
+                if ((_frames & 0x0F) == 0)
+                {
+                    Changed?.Invoke();
+                }
+            }
+            catch (Exception ex)
+            {
+                _drops++;
+                LastError = ex.Message;
             }
         }
 

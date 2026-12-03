@@ -136,11 +136,23 @@ namespace CryoUtils.Services.Recording
                     }
                     else if (options.RecordSystemAudio || options.RecordMicrophone)
                     {
+                        uint targetPid = 0;
+                        if (options.AudioAppOnly &&
+                            string.Equals(options.ReplayMonitor, "ActiveWindow", StringComparison.OrdinalIgnoreCase))
+                        {
+                            IntPtr fg = NativeMethods.GetForegroundWindow();
+                            if (fg != IntPtr.Zero)
+                            {
+                                NativeMethods.GetWindowThreadProcessId(fg, out targetPid);
+                            }
+                        }
+
                         _audio = new AudioMixer(
                             options.RecordSystemAudio,
                             options.RecordMicrophone,
                             options.SystemAudioDeviceId,
-                            options.MicrophoneDeviceId);
+                            options.MicrophoneDeviceId,
+                            targetPid);
                         _audio.MixedSamples += OnAudio;
                         if (!_audio.Start())
                         {
@@ -166,7 +178,22 @@ namespace CryoUtils.Services.Recording
 
         private void StartCapture(MonitorInfo monitor)
         {
-            var wgc = new WgcCaptureEngine(monitor.Handle, monitor.Bounds, _region);
+            IntPtr windowHandle = IntPtr.Zero;
+            if (string.Equals(_options?.ReplayMonitor, "ActiveWindow", StringComparison.OrdinalIgnoreCase))
+            {
+                IntPtr fg = NativeMethods.GetForegroundWindow();
+                if (fg != IntPtr.Zero)
+                {
+                    windowHandle = fg;
+                }
+            }
+
+            var wgc = new WgcCaptureEngine(
+                monitor.Handle,
+                monitor.Bounds,
+                _region,
+                windowHandle,
+                _options?.HideBorder ?? true);
             try
             {
                 wgc.FrameArrived += OnFrame;

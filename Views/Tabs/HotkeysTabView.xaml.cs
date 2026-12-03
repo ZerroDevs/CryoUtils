@@ -46,6 +46,18 @@ namespace CryoUtils.Views.Tabs
                 });
 
             AddRow(
+                LocalizationService.Get("Hotkeys_Record"),
+                LocalizationService.Get("Hotkeys_RecordDesc"),
+                settings.RecordHotkeyModifiers,
+                settings.RecordHotkeyKey,
+                enabled: !settings.ScreenshotOnlyMode,
+                (modifiers, key) =>
+                {
+                    settings.RecordHotkeyModifiers = modifiers;
+                    settings.RecordHotkeyKey = key;
+                });
+
+            AddRow(
                 LocalizationService.Get("Hotkeys_ColorPicker"),
                 LocalizationService.Get("Module_ColorDesc"),
                 settings.ColorPickerHotkeyModifiers,

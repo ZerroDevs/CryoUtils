@@ -97,6 +97,8 @@
                 <CheckBox x:Name="ChkCursorCoords" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource Capture_CursorCoords}" Margin="0,8,0,0" Checked="Setting_Changed" Unchecked="Setting_Changed"/>
                 <CheckBox x:Name="ChkCaptureCursor" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource Capture_MouseCursor}" Margin="0,8,0,0" Checked="Setting_Changed" Unchecked="Setting_Changed"/>
                 <TextBlock Text="{DynamicResource Capture_MouseCursorDesc}" Style="{StaticResource MutedText}" Margin="24,2,0,0"/>
+                <CheckBox x:Name="ChkUseWgcCapture" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource Capture_UseWgc}" Margin="0,8,0,0" Checked="Setting_Changed" Unchecked="Setting_Changed"/>
+                <TextBlock Text="{DynamicResource Capture_UseWgcDesc}" Style="{StaticResource MutedText}" Margin="24,2,0,0"/>
                 <CheckBox x:Name="ChkCaptureSound" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource Capture_Sound}" Margin="0,8,0,0" Checked="Setting_Changed" Unchecked="Setting_Changed"/>
                 <CheckBox x:Name="ChkShowLoupe" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource Capture_Loupe}" Margin="0,8,0,0" Checked="Setting_Changed" Unchecked="Setting_Changed"/>
                 <TextBlock Text="{DynamicResource Capture_LoupeDesc}" Style="{StaticResource MutedText}" Margin="24,2,0,0"/>
@@ -157,6 +159,16 @@
                     </Grid.ColumnDefinitions>
                     <TextBlock Text="{DynamicResource Capture_OcrLanguage}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" VerticalAlignment="Center"/>
                     <ComboBox Grid.Column="1" x:Name="CmbOcrLanguage" Style="{StaticResource CryoComboBox}" SelectionChanged="Setting_Changed" AutomationProperties.Name="{DynamicResource Capture_OcrLanguage}"/>
+                </Grid>
+                <Grid x:Name="RowOcrInstallPack" Margin="0,0,0,10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="156"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="{DynamicResource Capture_OcrInstallLabel}" Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" VerticalAlignment="Center"/>
+                    <ComboBox Grid.Column="1" x:Name="CmbOcrInstallPack" Style="{StaticResource CryoComboBox}" Margin="0,0,8,0" AutomationProperties.Name="{DynamicResource Capture_OcrInstallLabel}"/>
+                    <Button Grid.Column="2" x:Name="BtnInstallOcrPack" Content="{DynamicResource Capture_OcrInstallBtn}" Style="{StaticResource SecondaryButton}" Click="BtnInstallOcrPack_Click"/>
                 </Grid>
                 <CheckBox x:Name="ChkOcrLibraryIndex" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource Capture_OcrLibraryIndex}" Margin="0,0,0,10" Checked="Setting_Changed" Unchecked="Setting_Changed"/>
 

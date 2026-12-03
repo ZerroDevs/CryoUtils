@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:views="clr-namespace:CryoUtils.Views"
         Title="{DynamicResource Capture_OcrTitle}"
-        Width="620"
+        Width="710"
         SizeToContent="Height"
         MaxHeight="700"
         MinHeight="240"
@@ -75,26 +75,60 @@
                 </StackPanel>
 
                 <Grid Grid.Row="1" Margin="0,0,0,8">
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <WrapPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                         <CheckBox x:Name="ChkCodeMode"
                                   Style="{StaticResource CryoCheckBox}"
                                   Content="{DynamicResource Ocr_CodeMode}"
+                                  Margin="0,2,10,2"
                                   Checked="ChkCodeMode_Changed"
                                   Unchecked="ChkCodeMode_Changed"/>
+                        <CheckBox x:Name="ChkMarkdown"
+                                  Style="{StaticResource CryoCheckBox}"
+                                  Content="{DynamicResource Ocr_Markdown}"
+                                  Margin="0,2,10,2"
+                                  Checked="ChkMarkdown_Changed"
+                                  Unchecked="ChkMarkdown_Changed"/>
+                        <CheckBox x:Name="ChkColors"
+                                  Style="{StaticResource CryoCheckBox}"
+                                  Content="{DynamicResource Ocr_ColorsToggle}"
+                                  Margin="0,2,10,2"
+                                  Checked="ChkColors_Changed"
+                                  Unchecked="ChkColors_Changed"/>
                         <CheckBox x:Name="ChkWrap"
                                   Style="{StaticResource CryoCheckBox}"
                                   Content="{DynamicResource Ocr_Wrap}"
-                                  Margin="16,0,0,0"
+                                  Margin="0,2,10,2"
                                   Checked="ChkWrap_Changed"
                                   Unchecked="ChkWrap_Changed"/>
+                        <CheckBox x:Name="ChkRtl"
+                                  Style="{StaticResource CryoCheckBox}"
+                                  Content="{DynamicResource Ocr_Rtl}"
+                                  Margin="0,2,0,2"
+                                  Checked="ChkRtl_Changed"
+                                  Unchecked="ChkRtl_Changed"/>
+                    </WrapPanel>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Right">
+                        <ComboBox x:Name="CmbOcrLanguage"
+                                  Style="{StaticResource CryoComboBox}"
+                                  MinWidth="116"
+                                  MaxWidth="170"
+                                  Height="26"
+                                  FontSize="11"
+                                  Margin="0,0,10,0"
+                                  Visibility="Collapsed"
+                                  SelectionChanged="CmbOcrLanguage_SelectionChanged"
+                                  AutomationProperties.Name="{DynamicResource Ocr_Language}"/>
+                        <TextBlock x:Name="TxtMeta"
+                                   Foreground="{DynamicResource TextMutedBrush}"
+                                   FontFamily="{StaticResource CryoMono}"
+                                   FontSize="10"
+                                   VerticalAlignment="Center"
+                                   FlowDirection="LeftToRight"/>
                     </StackPanel>
-                    <TextBlock x:Name="TxtMeta"
-                               Foreground="{DynamicResource TextMutedBrush}"
-                               FontFamily="{StaticResource CryoMono}"
-                               FontSize="10"
-                               HorizontalAlignment="Right"
-                               VerticalAlignment="Center"
-                               FlowDirection="LeftToRight"/>
                 </Grid>
 
                 <RichTextBox x:Name="TxtResult"

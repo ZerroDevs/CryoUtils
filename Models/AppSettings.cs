@@ -12,6 +12,7 @@ namespace CryoUtils.Models
         public string Theme { get; set; } = "Dark"; // "Dark", "Light" or "System"
         public string AccentPreset { get; set; } = "CryoBlue"; // CryoBlue, Cyan, Emerald, Violet, Amber, Rose
         public bool StartWithWindows { get; set; } = false;
+        public bool StartWithWindowsAsAdmin { get; set; } = false;
         public bool LaunchInBackground { get; set; } = true;
         public string TrayLeftClickAction { get; set; } = "Dashboard"; // "Dashboard" or "Capture"
         public bool NotificationsEnabled { get; set; } = true;
@@ -48,6 +49,8 @@ namespace CryoUtils.Models
         public string LiveDrawHotkeyKey { get; set; } = "D";
         public string ActiveWindowSnapHotkeyModifiers { get; set; } = "Ctrl+Alt";
         public string ActiveWindowSnapHotkeyKey { get; set; } = "S";
+        public string RecordHotkeyModifiers { get; set; } = "Ctrl+Alt";
+        public string RecordHotkeyKey { get; set; } = "R";
         public bool PrintScreenFallbackSuggested { get; set; } = false;
 
         // Capture
@@ -65,8 +68,10 @@ namespace CryoUtils.Models
         public bool InstantCaptureCopy { get; set; } = false;
         public bool ShowCursorCoordinates { get; set; } = false;
         public bool CaptureMouseCursor { get; set; } = false;
+        public bool UseWgcScreenshotEngine { get; set; } = false;
         public string CaptureRightClickAction { get; set; } = "GoBack"; // GoBack, GoBackThenClose, Close, ContextMenu, Nothing
         public string OcrLanguageTag { get; set; } = "";
+        public bool OcrShowColors { get; set; } = true;
         public bool OcrLibraryIndexingEnabled { get; set; } = true;
         public bool ArchiveCopiedCaptures { get; set; } = true;
         public bool CloudUploadEnabled { get; set; } = true;
@@ -86,6 +91,8 @@ namespace CryoUtils.Models
         // GIF / recorder
         public int GifFps { get; set; } = 15;
         public string RecorderFormat { get; set; } = "GIF"; // GIF or MP4
+        public string RecorderCodec { get; set; } = "H264"; // H264 or HEVC
+        public string RecorderSourceMode { get; set; } = "Region"; // Region or ActiveWindow
         public int MaxRecordingSeconds { get; set; } = 300;
         public bool RecorderCopyOnStop { get; set; } = true;
         public int RecorderFps { get; set; } = 30;
@@ -101,6 +108,10 @@ namespace CryoUtils.Models
         public bool RecorderKeystrokeHud { get; set; } = false;
         public bool RecorderWebcam { get; set; } = false;
         public bool RecorderTrimBeforeSave { get; set; } = true;
+        public bool RecorderHideBorder { get; set; } = true;
+        public bool RecorderAudioAppOnly { get; set; } = false;
+        public int RecorderTargetSizeMb { get; set; } = 0; // 0 = Off, 10, 25, 50
+        public bool RecorderShowHud { get; set; } = false;
         public bool ReplayEnabled { get; set; } = false;
         public int ReplaySeconds { get; set; } = 30;
         public string ReplayMonitor { get; set; } = "Primary"; // Primary or Cursor

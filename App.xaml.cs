@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.IO;
 using System.Linq;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -30,6 +32,8 @@ namespace CryoUtils
         private ImageEditorWindow? _imageEditor;
         private DeveloperToolboxWindow? _developerToolbox;
         private ToastWindow? _toast;
+        private RecordingBarWindow? _activeRecordingBar;
+        private RecordingHudWindow? _replayHud;
         private string? _lastLanguage;
         private bool _lastContextMenuEnabled;
         private bool _lastScreenshotOnly;
@@ -89,14 +93,38 @@ namespace CryoUtils
             DispatcherUnhandledException += OnDispatcherUnhandledException;
             AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
 
-            // Installer cleanup hook. This must run before any startup/settings side effects.
+            // Installer cleanup & elevated startup task helpers. Must run before any settings/UI side effects.
             if (e.Args.Any(argument =>
                     string.Equals(argument, "--uninstall-cleanup", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(argument, "--unregister-context-menu", StringComparison.OrdinalIgnoreCase)))
             {
                 CryoContextMenuService.UnregisterAll();
-                StartupService.SetEnabled(false);
+                StartupService.RemoveRegistryRun();
+                StartupService.DeleteScheduledTaskDirect();
                 Shutdown();
+                return;
+            }
+
+            if (e.Args.Any(argument =>
+                    string.Equals(argument, "--register-startup-admin", StringComparison.OrdinalIgnoreCase)))
+            {
+                int idx = Array.FindIndex(e.Args, a =>
+                    string.Equals(a, "--register-startup-admin", StringComparison.OrdinalIgnoreCase));
+                string targetExe = idx >= 0 && idx + 1 < e.Args.Length && !string.IsNullOrWhiteSpace(e.Args[idx + 1])
+                    ? e.Args[idx + 1]
+                    : StartupService.GetExecutablePath();
+                StartupService.RemoveRegistryRun();
+                bool ok = StartupService.RegisterScheduledTaskDirect(targetExe);
+                Shutdown(ok ? 0 : 1);
+                return;
+            }
+
+            if (e.Args.Any(argument =>
+                    string.Equals(argument, "--unregister-startup-admin", StringComparison.OrdinalIgnoreCase)))
+            {
+                StartupService.RemoveRegistryRun();
+                bool ok = StartupService.DeleteScheduledTaskDirect();
+                Shutdown(ok ? 0 : 1);
                 return;
             }
 
@@ -114,7 +142,7 @@ namespace CryoUtils
             _lastLanguage = settings.Language;
             ThemeService.Initialize(settings.Theme);
             LocalizationService.Instance.Apply(settings.Language);
-            StartupService.SetEnabled(settings.StartWithWindows);
+            StartupService.Sync(settings.StartWithWindows, settings.StartWithWindowsAsAdmin);
 
             // Handle CLI file action commands: CryoUtils.exe --action <action_id> "<file_path>"
             int actionIdx = Array.FindIndex(e.Args, a => string.Equals(a, "--action", StringComparison.OrdinalIgnoreCase));
@@ -140,28 +168,69 @@ namespace CryoUtils
                 string.Equals(argument, "--tray", StringComparison.OrdinalIgnoreCase));
 
             _singleInstanceMutex = new Mutex(initiallyOwned: true, @"Local\CryoUtils.SingleInstance.v1", out bool createdNew);
-            try
-            {
-                _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\CryoUtils.Activate.v1");
-            }
-            catch
-            {
-                _activateEvent = null;
-            }
-
             if (!createdNew)
             {
                 if (!backgroundLaunch)
                 {
-                    try { _activateEvent?.Set(); } catch { }
+                    try
+                    {
+                        using var existingActivate = EventWaitHandleAcl.OpenExisting(
+                            @"Local\CryoUtils.Activate.v1",
+                            EventWaitHandleRights.Modify | EventWaitHandleRights.Synchronize);
+                        existingActivate.Set();
+                    }
+                    catch
+                    {
+                        try
+                        {
+                            using var fallbackActivate = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\CryoUtils.Activate.v1");
+                            fallbackActivate.Set();
+                        }
+                        catch
+                        {
+                        }
+                    }
                 }
 
-                try { _activateEvent?.Dispose(); } catch { }
                 try { _singleInstanceMutex?.Dispose(); } catch { }
-                _activateEvent = null;
                 _singleInstanceMutex = null;
                 Shutdown(0);
                 return;
+            }
+
+            try
+            {
+                var security = new EventWaitHandleSecurity();
+                using var identity = WindowsIdentity.GetCurrent();
+                if (identity.User != null)
+                {
+                    // Allow a non-elevated second launch by the same user to wake an elevated tray instance.
+                    security.AddAccessRule(new EventWaitHandleAccessRule(
+                        identity.User,
+                        EventWaitHandleRights.Modify | EventWaitHandleRights.Synchronize | EventWaitHandleRights.ReadPermissions,
+                        AccessControlType.Allow));
+                    _activateEvent = EventWaitHandleAcl.Create(
+                        false,
+                        EventResetMode.AutoReset,
+                        @"Local\CryoUtils.Activate.v1",
+                        out _,
+                        security);
+                }
+                else
+                {
+                    _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\CryoUtils.Activate.v1");
+                }
+            }
+            catch
+            {
+                try
+                {
+                    _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\CryoUtils.Activate.v1");
+                }
+                catch
+                {
+                    _activateEvent = null;
+                }
             }
 
             if (_activateEvent != null)
@@ -319,15 +388,89 @@ namespace CryoUtils
             window.ShowDialog();
         }
 
+        public void SetActiveRecordingBar(RecordingBarWindow? bar) => _activeRecordingBar = bar;
+
+        public void ToggleDirectRecording()
+        {
+            var settings = SettingsService.Instance.Current;
+            if (!settings.CaptureEnabled)
+            {
+                ShowToast(LocalizationService.Get("Module_OffNote"));
+                return;
+            }
+
+            if (_activeRecordingBar != null)
+            {
+                _activeRecordingBar.StopAndSaveFromHotkey();
+                return;
+            }
+
+            Int32Rect region;
+            if (string.Equals(settings.RecorderSourceMode, "ActiveWindow", StringComparison.OrdinalIgnoreCase))
+            {
+                IntPtr fg = NativeMethods.GetForegroundWindow();
+                var bounds = fg != IntPtr.Zero ? ScreenCaptureService.GetWindowBounds(fg) : default;
+                if (bounds.Width >= 16 && bounds.Height >= 16)
+                {
+                    region = new Int32Rect(bounds.Left, bounds.Top, bounds.Width, bounds.Height);
+                }
+                else
+                {
+                    var m = ScreenCaptureService.GetMonitors().FirstOrDefault();
+                    var b = m?.Bounds ?? ScreenCaptureService.GetVirtualBounds();
+                    region = new Int32Rect(b.Left, b.Top, b.Width, b.Height);
+                }
+            }
+            else if (settings.LastCaptureX.HasValue && settings.LastCaptureY.HasValue &&
+                     settings.LastCaptureWidth is >= 16 && settings.LastCaptureHeight is >= 16)
+            {
+                region = new Int32Rect(
+                    (int)Math.Round(settings.LastCaptureX.Value),
+                    (int)Math.Round(settings.LastCaptureY.Value),
+                    (int)Math.Round(settings.LastCaptureWidth.Value),
+                    (int)Math.Round(settings.LastCaptureHeight.Value));
+            }
+            else
+            {
+                var m = ScreenCaptureService.GetMonitors().FirstOrDefault();
+                var b = m?.Bounds ?? ScreenCaptureService.GetVirtualBounds();
+                region = new Int32Rect(b.Left, b.Top, b.Width, b.Height);
+            }
+
+            EnsureUiResourcesLoaded();
+            var bar = new RecordingBarWindow(region);
+            bar.Show();
+        }
+
         public void SetRecordingState(bool active)
         {
             _recordingActive = active;
-            _tray?.SetRecordingBadge(active || ReplayService.Instance.IsRunning);
+            SyncRecordingBadge();
         }
 
         public void SyncRecordingBadge()
         {
-            _tray?.SetRecordingBadge(_recordingActive || ReplayService.Instance.IsRunning);
+            bool replayActive = ReplayService.Instance.IsRunning;
+            _tray?.SetRecordingBadge(_recordingActive || replayActive);
+            bool showReplayHud = !_recordingActive &&
+                                 replayActive &&
+                                 SettingsService.Instance.Current.RecorderShowHud &&
+                                 !_exiting;
+            if (showReplayHud)
+            {
+                if (_replayHud == null)
+                {
+                    EnsureUiResourcesLoaded();
+                    _replayHud = new RecordingHudWindow();
+                    _replayHud.UpdateBadge("REPLAY", isRecording: false);
+                    _replayHud.Show();
+                }
+            }
+            else if (_replayHud != null)
+            {
+                try { _replayHud.Close(); } catch { }
+                _replayHud = null;
+            }
         }
 
         public void ApplyReplayPreference()
@@ -425,6 +568,26 @@ namespace CryoUtils
                 {
                     path = await ReplayService.Instance.SaveLastAsync(
                         copyToClipboard: false);
+                }
+
+                if (settings.RecorderTargetSizeMb > 0 && File.Exists(path))
+                {
+                    long targetBytes = (long)settings.RecorderTargetSizeMb * 1024L * 1024L;
+                    if (new FileInfo(path).Length > targetBytes)
+                    {
+                        string compressedOut = Path.Combine(
+                            Path.GetDirectoryName(path)!,
+                            $"{Path.GetFileNameWithoutExtension(path)}_{settings.RecorderTargetSizeMb}mb.mp4");
+                        await MediaConversionService.CompressVideoForDiscordAsync(
+                            path,
+                            compressedOut,
+                            Math.Max(1_000_000L, targetBytes - 350_000L));
+                        if (File.Exists(compressedOut) && new FileInfo(compressedOut).Length > 0)
+                        {
+                            TryDeleteFile(path);
+                            File.Move(compressedOut, path, overwrite: true);
+                        }
+                    }
                 }
 
                 if (settings.RecorderCopyOnStop)
@@ -701,7 +864,10 @@ namespace CryoUtils
             try
             {
                 var image = ImageIO.LoadThumbnail(dialog.FileName, 12000);
-                string text = await OcrService.RecognizeAsync(image);
+                var result = await OcrService.RecognizeDetailedAsync(
+                    image,
+                    includeVisualMetadata: SettingsService.Instance.Current.OcrShowColors);
+                string text = result.Text;
                 if (string.IsNullOrWhiteSpace(text))
                 {
                     ShowToast(LocalizationService.Get("Capture_OcrEmpty"));
@@ -709,7 +875,7 @@ namespace CryoUtils
                 }
 
                 EnsureUiResourcesLoaded();
-                var ocrWin = new OcrResultWindow(text);
+                var ocrWin = new OcrResultWindow(text, image, result.LanguageTag, result.StyledLines, result.MarkdownText);
                 ocrWin.Closed += (_, _) =>
                 {
                     if (!_exiting)
@@ -869,7 +1035,7 @@ namespace CryoUtils
                 // The menu is localized, so rebuild it only when the language changes.
                 CryoContextMenuService.RegisterAll();
             }
-            StartupService.SetEnabled(settings.StartWithWindows);
+            StartupService.Sync(settings.StartWithWindows, settings.StartWithWindowsAsAdmin);
             bool full = !settings.ScreenshotOnlyMode;
             ClipboardService.Instance.SetEnabled(full && settings.ClipboardHistoryEnabled);
             ClipboardService.Instance.SetPersistence(settings.ClipboardPersistenceEnabled);
@@ -986,6 +1152,11 @@ namespace CryoUtils
                 settings.CaptureEnabled,
                 settings.ActiveWindowSnapHotkeyModifiers,
                 settings.ActiveWindowSnapHotkeyKey);
+            RegisterHotkey(
+                GlobalHotkeyService.RecordHotkeyId,
+                full && settings.CaptureEnabled,
+                settings.RecordHotkeyModifiers,
+                settings.RecordHotkeyKey);
         }
 
         private static string? BuildRepeatRegionModifiers(string? baseModifiers)
@@ -1029,6 +1200,9 @@ namespace CryoUtils
                     break;
                 case GlobalHotkeyService.ActiveWindowSnapHotkeyId:
                     SnapActiveWindow();
+                    break;
+                case GlobalHotkeyService.RecordHotkeyId:
+                    ToggleDirectRecording();
                     break;
                 case GlobalHotkeyService.ColorPickerHotkeyId:
                     OpenColorPicker();
@@ -1185,14 +1359,17 @@ namespace CryoUtils
 
                     case "ocr-text":
                         var ocrBmp = ImageProcessingService.LoadWpfBitmap(filePath);
-                        string recognized = await OcrService.RecognizeAsync(ocrBmp);
+                        var ocrResult = await OcrService.RecognizeDetailedAsync(
+                            ocrBmp,
+                            includeVisualMetadata: SettingsService.Instance.Current.OcrShowColors);
+                        string recognized = ocrResult.Text;
                         if (string.IsNullOrWhiteSpace(recognized))
                         {
                             ShowToast(LocalizationService.Get("Capture_OcrEmpty"));
                             break;
                         }
                         CopyTextSafe(recognized);
-                        var ocrWin = new OcrResultWindow(recognized);
+                        var ocrWin = new OcrResultWindow(recognized, ocrBmp, ocrResult.LanguageTag, ocrResult.StyledLines, ocrResult.MarkdownText);
                         ocrWin.Closed += (_, _) => Shutdown();
                         ocrWin.Show();
                         ocrWin.Activate();

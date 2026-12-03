@@ -1,9 +1,12 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
 using CryoUtils.Services;
 using Microsoft.Win32;
 
@@ -43,6 +46,7 @@ namespace CryoUtils.Views.Tabs
                 MainTabHelpers.SelectTag(CmbAccent, ThemeService.NormalizeAccent(settings.AccentPreset));
                 MainTabHelpers.SelectTag(CmbLanguage, settings.Language);
                 ChkStartWithWindows.IsChecked = settings.StartWithWindows;
+                ChkStartWithWindowsAdmin.IsChecked = settings.StartWithWindowsAsAdmin;
                 ChkLaunchBackground.IsChecked = settings.LaunchInBackground;
                 ChkAnchorToTray.IsChecked = settings.AnchorToTray;
                 ChkDisableNotifications.IsChecked = !settings.NotificationsEnabled;
@@ -77,7 +81,140 @@ namespace CryoUtils.Views.Tabs
                     SettingsService.Instance.Current.LastUpdateVersion);
             }
             RefreshRollbackUi();
+            RefreshStartupAdminUi();
             ApplyScreenshotOnlyUi();
+            _ = RefreshHealthSummaryAsync();
+        }
+
+        private async Task RefreshHealthSummaryAsync()
+        {
+            if (TxtPillStartup == null || TxtPillAdmin == null || TxtPillOcr == null || TxtPillHotkeys == null)
+            {
+                return;
+            }
+
+            var settings = SettingsService.Instance.Current;
+            bool isAdmin = StartupService.IsRunningAsAdministrator();
+            bool hasCompatAdmin = StartupService.HasRunAsAdminCompatFlag();
+            bool regEnabled = StartupService.IsRegistryRunEnabled();
+
+            var (taskEnabled, ocrTags) = await Task.Run(() =>
+            {
+                bool task = settings.StartWithWindowsAsAdmin && StartupService.IsScheduledTaskEnabled();
+                var langs = new List<string>();
+                try
+                {
+                    foreach (var l in OcrService.GetAvailableLanguages())
+                    {
+                        if (!string.IsNullOrWhiteSpace(l.Tag))
+                        {
+                            langs.Add(l.Tag);
+                        }
+                    }
+                }
+                catch
+                {
+                }
+                return (task, langs);
+            });
+
+            if (!IsLoaded && PresentationSource.FromVisual(this) == null)
+            {
+                return;
+            }
+
+            // 1. Startup pill
+            if (!settings.StartWithWindows)
+            {
+                SetPill(PillStartup, TxtPillStartup,
+                    LocalizationService.Format("Status_StartupFmt", LocalizationService.Get("Status_Off")),
+                    isGood: null);
+            }
+            else if (settings.StartWithWindowsAsAdmin)
+            {
+                SetPill(PillStartup, TxtPillStartup,
+                    LocalizationService.Format("Status_StartupFmt",
+                        taskEnabled ? LocalizationService.Get("Status_AdminTask") : LocalizationService.Get("Status_Pending")),
+                    isGood: taskEnabled);
+            }
+            else if (hasCompatAdmin)
+            {
+                SetPill(PillStartup, TxtPillStartup,
+                    LocalizationService.Format("Status_StartupFmt", LocalizationService.Get("Status_BlockedAdmin")),
+                    isGood: false);
+            }
+            else
+            {
+                SetPill(PillStartup, TxtPillStartup,
+                    LocalizationService.Format("Status_StartupFmt",
+                        regEnabled ? LocalizationService.Get("Status_Registry") : LocalizationService.Get("Status_Off")),
+                    isGood: regEnabled);
+            }
+
+            // 2. Permissions pill
+            SetPill(PillAdmin, TxtPillAdmin,
+                LocalizationService.Format("Status_PermsFmt",
+                    isAdmin ? LocalizationService.Get("Status_Admin") : LocalizationService.Get("Status_Standard")),
+                isGood: isAdmin ? true : null);
+
+            // 3. OCR Packs pill
+            string ocrValue = ocrTags.Count > 0
+                ? string.Join(", ", ocrTags.Take(4)) + (ocrTags.Count > 4 ? $" +{ocrTags.Count - 4}" : "")
+                : LocalizationService.Get("Status_None");
+            SetPill(PillOcr, TxtPillOcr,
+                LocalizationService.Format("Status_OcrFmt", ocrValue),
+                isGood: ocrTags.Count > 0);
+
+            // 4. Hotkeys pill
+            var hotkeys = GlobalHotkeyService.Instance;
+            bool captureOk = !settings.CaptureEnabled ||
+                             string.IsNullOrWhiteSpace(settings.CaptureHotkeyKey) ||
+                             hotkeys.IsRegistered(GlobalHotkeyService.CaptureHotkeyId);
+            bool snapOk = !settings.CaptureEnabled ||
+                          string.IsNullOrWhiteSpace(settings.ActiveWindowSnapHotkeyKey) ||
+                          hotkeys.IsRegistered(GlobalHotkeyService.ActiveWindowSnapHotkeyId);
+            bool pickerOk = settings.ScreenshotOnlyMode || !settings.ColorPickerEnabled ||
+                            string.IsNullOrWhiteSpace(settings.ColorPickerHotkeyKey) ||
+                            hotkeys.IsRegistered(GlobalHotkeyService.ColorPickerHotkeyId);
+            bool pinnerOk = settings.ScreenshotOnlyMode || !settings.WindowPinnerEnabled ||
+                            string.IsNullOrWhiteSpace(settings.WindowPinnerHotkeyKey) ||
+                            hotkeys.IsRegistered(GlobalHotkeyService.WindowPinnerHotkeyId);
+            bool allHotkeysOk = captureOk && snapOk && pickerOk && pinnerOk;
+
+            SetPill(PillHotkeys, TxtPillHotkeys,
+                LocalizationService.Format("Status_HotkeysFmt",
+                    allHotkeysOk ? LocalizationService.Get("Status_Ok") : LocalizationService.Get("Status_Conflict")),
+                isGood: allHotkeysOk);
+        }
+
+        private static void SetPill(Border pill, TextBlock label, string text, bool? isGood)
+        {
+            label.Text = text;
+            if (isGood == true)
+            {
+                label.Foreground = ThemeService.GetBrush("SuccessTextBrush");
+                pill.BorderBrush = ThemeService.GetBrush("SuccessTextBrush");
+            }
+            else if (isGood == false)
+            {
+                label.Foreground = ThemeService.GetBrush("WarningTextBrush");
+                pill.BorderBrush = ThemeService.GetBrush("WarningTextBrush");
+            }
+            else
+            {
+                label.Foreground = ThemeService.GetBrush("TextSecondaryBrush");
+                pill.BorderBrush = ThemeService.GetBrush("DividerBrush");
+            }
+        }
+
+        private void RefreshStartupAdminUi()
+        {
+            bool startupOn = ChkStartWithWindows.IsChecked == true;
+            bool asAdmin = ChkStartWithWindowsAdmin.IsChecked == true;
+            ChkStartWithWindowsAdmin.IsEnabled = startupOn;
+            ChkStartWithWindowsAdmin.Opacity = startupOn ? 1.0 : 0.55;
+            bool needsAdminTask = startupOn && !asAdmin && StartupService.HasRunAsAdminCompatFlag();
+            TxtStartupAdminHint.Visibility = needsAdminTask ? Visibility.Visible : Visibility.Collapsed;
         }
 
         public void ApplyScreenshotOnlyUi()
@@ -97,7 +234,27 @@ namespace CryoUtils.Views.Tabs
             MemoryTrimService.PauseForInteraction();
             var settings = SettingsService.Instance.Current;
             bool anchorChanged = settings.AnchorToTray != (ChkAnchorToTray.IsChecked == true);
-            settings.StartWithWindows = ChkStartWithWindows.IsChecked == true;
+            bool requestedStartup = ChkStartWithWindows.IsChecked == true;
+            bool requestedStartupAdmin = ChkStartWithWindowsAdmin.IsChecked == true;
+            bool startupChanged = settings.StartWithWindows != requestedStartup ||
+                                  settings.StartWithWindowsAsAdmin != requestedStartupAdmin;
+
+            if (startupChanged)
+            {
+                bool applied = StartupService.ApplyUserSelection(requestedStartup, requestedStartupAdmin);
+                if (!applied && requestedStartup && requestedStartupAdmin)
+                {
+                    requestedStartupAdmin = false;
+                    _loading = true;
+                    try { ChkStartWithWindowsAdmin.IsChecked = false; }
+                    finally { _loading = false; }
+                    StartupService.ApplyUserSelection(requestedStartup, false);
+                    App.CurrentApp?.ShowToast(LocalizationService.Get("General_StartupAdminDenied"));
+                }
+            }
+
+            settings.StartWithWindows = requestedStartup;
+            settings.StartWithWindowsAsAdmin = requestedStartupAdmin;
             settings.LaunchInBackground = ChkLaunchBackground.IsChecked == true;
             settings.AnchorToTray = ChkAnchorToTray.IsChecked == true;
             settings.NotificationsEnabled = ChkDisableNotifications.IsChecked != true;
@@ -109,10 +266,11 @@ namespace CryoUtils.Views.Tabs
             settings.AutomaticUpdateChecks = ChkAutoUpdates.IsChecked == true;
             settings.SaveRollbackOnUpdate = ChkSaveRollback.IsChecked == true;
 
-            StartupService.SetEnabled(settings.StartWithWindows);
             SettingsService.Instance.Save();
             TopmostService.Instance.ApplySettings();
+            RefreshStartupAdminUi();
             ApplyScreenshotOnlyUi();
+            _ = RefreshHealthSummaryAsync();
             if (anchorChanged && settings.AnchorToTray)
             {
                 AnchorToTrayChanged?.Invoke();

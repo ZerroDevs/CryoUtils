@@ -192,13 +192,19 @@ namespace CryoUtils.Tests
                 });
                 AssertEqual("settings-output", fromSettings.SystemAudioDeviceId);
                 AssertEqual("settings-input", fromSettings.MicrophoneDeviceId);
-                AssertEqual(60, options.NormalizedFps);
+                AssertEqual(120, options.NormalizedFps);
+                AssertEqual(240, new RecordingOptions { Fps = 500 }.NormalizedFps);
                 AssertEqual(3600, options.NormalizedMaxSeconds);
                 AssertEqual(15, options.NormalizedReplaySeconds);
                 var size = options.ResolveSize(1920, 1080);
                 AssertEqual(1280, size.Width);
                 AssertEqual(720, size.Height);
-                AssertTrue(options.ResolveBitrate(size.Width, size.Height) > 0);
+                int h264Bitrate = options.ResolveBitrate(size.Width, size.Height);
+                int hevcBitrate = new RecordingOptions { Fps = 120, Resolution = "720p", Codec = "HEVC" }
+                    .ResolveBitrate(size.Width, size.Height);
+                AssertTrue(h264Bitrate > 0 && hevcBitrate < h264Bitrate);
+                int hz = ScreenCaptureService.GetMonitorRefreshRateHz();
+                AssertTrue(hz >= 15 && hz <= 240);
             });
 
             Test("replay retention and disk estimates", () =>
@@ -663,17 +669,102 @@ namespace CryoUtils.Tests
                 var s = new AppSettings();
                 AssertTrue(s.LaunchInBackground);
                 AssertTrue(!s.StartWithWindows);
+                AssertTrue(!s.StartWithWindowsAsAdmin);
                 AssertTrue(s.NotificationsEnabled);
                 AssertTrue(s.HoverWindowHighlight);
                 AssertTrue(!s.ShowCursorCoordinates);
                 AssertTrue(!s.CaptureMouseCursor);
+                AssertTrue(!s.UseWgcScreenshotEngine);
+                AssertTrue(s.RecorderHideBorder);
+                AssertTrue(!s.RecorderAudioAppOnly);
+                AssertEqual(0, s.RecorderTargetSizeMb);
+                AssertTrue(!s.RecorderShowHud);
+                AssertEqual("R", s.RecordHotkeyKey);
                 AssertTrue(!s.InstantCaptureCopy);
                 AssertEqual("GoBack", s.CaptureRightClickAction);
+            });
+
+            Test("StartupService builds valid HighestAvailable Task Scheduler XML", () =>
+            {
+                string xml = StartupService.BuildScheduledTaskXml(
+                    @"C:\Program Files\CryoUtils & Tools\CryoUtils.exe",
+                    "S-1-5-21-1000",
+                    @"PC\Test&User");
+                AssertTrue(xml.Contains("<RunLevel>HighestAvailable</RunLevel>"));
+                AssertTrue(xml.Contains("<LogonTrigger>"));
+                AssertTrue(xml.Contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+                AssertTrue(xml.Contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+                AssertTrue(xml.Contains("<Arguments>--background</Arguments>"));
+                AssertTrue(xml.Contains("CryoUtils &amp; Tools"));
+                AssertTrue(xml.Contains(@"PC\Test&amp;User"));
             });
 
             Test("ScreenCaptureService.DrawCursorOnDc ignores IntPtr.Zero safely", () =>
             {
                 ScreenCaptureService.DrawCursorOnDc(IntPtr.Zero, 0, 0, 100, 100);
+            });
+
+            Test("OcrService scores Arabic vs English candidates and reconstructs RTL lines", () =>
+            {
+                double arScore = OcrService.ScoreOcrCandidate("إضافة ملاحظة جديدة", "ar-SA");
+                double enNoiseScore = OcrService.ScoreOcrCandidate("åhädn + ülhädnJl", "en-US");
+                AssertTrue(arScore > enNoiseScore);
+
+                double enProseScore = OcrService.ScoreOcrCandidate("Extract text from selection", "en-US");
+                double arFallbackScore = OcrService.ScoreOcrCandidate("Extract text from selection", "ar-SA");
+                double esAsciiScore = OcrService.ScoreOcrCandidate("Extract text from selection", "es-ES");
+                AssertTrue(enProseScore > arFallbackScore);
+                AssertTrue(enProseScore > esAsciiScore);
+
+                double esAccentedScore = OcrService.ScoreOcrCandidate("Configuración rápida en español", "es-ES");
+                double enAccentedPenalty = OcrService.ScoreOcrCandidate("Configuración rápida en español", "en-US");
+                AssertTrue(esAccentedScore > enAccentedPenalty);
+
+                var rtlLine = new[]
+                {
+                    new WinRtBridge.OcrWordBox("ملاحظة", new Rect(10, 10, 40, 16)),
+                    new WinRtBridge.OcrWordBox("إضافة", new Rect(60, 10, 40, 16)),
+                    new WinRtBridge.OcrWordBox("11:30", new Rect(120, 10, 35, 16))
+                };
+                AssertEqual("11:30 إضافة ملاحظة", OcrService.BuildLogicalLineText(rtlLine, isRtlLanguage: true));
+
+                var mixedRtlLine = new[]
+                {
+                    new WinRtBridge.OcrWordBox("v2", new Rect(45, 10, 20, 16)),
+                    new WinRtBridge.OcrWordBox("API", new Rect(10, 10, 30, 16)),
+                    new WinRtBridge.OcrWordBox("واجهة", new Rect(90, 10, 40, 16))
+                };
+                AssertEqual("واجهة API v2", OcrService.BuildLogicalLineText(mixedRtlLine, isRtlLanguage: true));
+
+                AssertNear(4.0, OcrService.ComputeOcrScale(160, 40, 4096), 0.01);
+                AssertNear(3.0, OcrService.ComputeOcrScale(300, 100, 4096), 0.01);
+                AssertNear(2.0, OcrService.ComputeOcrScale(973, 568, 4096), 0.01);
+                AssertNear(1.0, OcrService.ComputeOcrScale(1920, 1080, 4096), 0.01);
+                AssertNear(0.5, OcrService.ComputeOcrScale(8192, 4096, 4096), 0.01);
+
+                byte[] tiny = new byte[2 * 2 * 4];
+                for (int i = 0; i < tiny.Length; i += 4)
+                {
+                    tiny[i] = 20; tiny[i + 1] = 20; tiny[i + 2] = 20; tiny[i + 3] = 255;
+                }
+                tiny[4] = 220; tiny[5] = 220; tiny[6] = 220;
+                byte[] padded = OcrService.PadBgraPixels(tiny, 2, 2, 4);
+                AssertEqual(10 * 10 * 4, padded.Length);
+                byte[] norm = OcrService.BuildContrastNormalizedPixels(tiny, 2, 2);
+                AssertTrue(norm[0] > 200 && norm[4] < 50);
+
+                var mdLines = new[]
+                {
+                    new OcrStyledLine(new[] { new OcrStyledWord("Changes", Colors.White, null, true, false) }, IsHeading: true, IsBullet: false),
+                    new OcrStyledLine(new[]
+                    {
+                        new OcrStyledWord("•", Colors.White, null, false, false),
+                        new OcrStyledWord("Run", Colors.White, null, false, false),
+                        new OcrStyledWord("dotnet", Colors.Gold, Color.FromRgb(40, 40, 40), false, true)
+                    }, IsHeading: false, IsBullet: true)
+                };
+                string mdOut = OcrService.BuildMarkdownFromStyledLines(mdLines);
+                AssertEqual("## Changes\n- Run `dotnet`", mdOut);
             });
 
             Test("QrResultWindow.TryParseWifiPayload parses WPA and escaped Wi-Fi QR strings", () =>

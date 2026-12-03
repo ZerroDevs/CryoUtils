@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Threading;
 using CryoUtils.Services;
 using Drawing = System.Drawing;
 
@@ -39,6 +40,8 @@ namespace CryoUtils.Tray
         private string _lastRightClickAction = "GoBack";
         private bool _iconAdded;
         private bool _disposed;
+        private DispatcherTimer? _trayRetryTimer;
+        private int _trayRetryRemaining;
 
         // BGR COLORREF constants matching the original dark slate + blue palette.
         private const uint ColorSurfaceBg = 0x001C1814;     // RGB(20, 24, 28)
@@ -101,7 +104,17 @@ namespace CryoUtils.Tray
 
             CreateMenuFonts();
             RebuildMenu();
+            if (_hwnd != IntPtr.Zero && _wmTaskbarCreated != 0)
+            {
+                // Allow Medium-integrity explorer.exe to notify an elevated tray host when the taskbar starts/restarts.
+                try { NativeMethods.ChangeWindowMessageFilterEx(_hwnd, _wmTaskbarCreated, NativeMethods.MSGFLT_ALLOW, IntPtr.Zero); }
+                catch { }
+            }
             AddOrUpdateNotifyIcon(add: true, LocalizationService.Get("Tray_Tooltip"));
+            if (!_iconAdded)
+            {
+                ScheduleTrayIconRetry();
+            }
 
             LocalizationService.Instance.LanguageChanged += OnLanguageChanged;
             TopmostService.Instance.StateChanged += OnTopmostStateChanged;
@@ -187,11 +200,52 @@ namespace CryoUtils.Tray
             if (add || !_iconAdded)
             {
                 _iconAdded = NativeMethods.Shell_NotifyIconW(NativeMethods.NIM_ADD, ref nid);
+                if (_iconAdded)
+                {
+                    StopTrayIconRetry();
+                }
             }
             else
             {
                 NativeMethods.Shell_NotifyIconW(NativeMethods.NIM_MODIFY, ref nid);
             }
+        }
+
+        private void ScheduleTrayIconRetry()
+        {
+            if (_disposed || _iconAdded || _hwnd == IntPtr.Zero)
+            {
+                return;
+            }
+
+            _trayRetryRemaining = 20;
+            _trayRetryTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
+            _trayRetryTimer.Tick += (_, _) =>
+            {
+                if (_disposed || _iconAdded || --_trayRetryRemaining <= 0)
+                {
+                    StopTrayIconRetry();
+                    return;
+                }
+
+                AddOrUpdateNotifyIcon(
+                    add: true,
+                    _recordingBadge
+                        ? LocalizationService.Get("Tray_RecordingTooltip")
+                        : LocalizationService.Get("Tray_Tooltip"));
+            };
+            _trayRetryTimer.Start();
+        }
+
+        private void StopTrayIconRetry()
+        {
+            if (_trayRetryTimer == null)
+            {
+                return;
+            }
+
+            _trayRetryTimer.Stop();
+            _trayRetryTimer = null;
         }
 
         private void RemoveNotifyIcon()
@@ -939,6 +993,7 @@ namespace CryoUtils.Tray
             }
 
             _disposed = true;
+            StopTrayIconRetry();
             LocalizationService.Instance.LanguageChanged -= OnLanguageChanged;
             TopmostService.Instance.StateChanged -= OnTopmostStateChanged;
             SettingsService.Instance.SettingsChanged -= OnSettingsChanged;

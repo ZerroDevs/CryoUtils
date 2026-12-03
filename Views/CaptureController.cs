@@ -1328,7 +1328,9 @@ namespace CryoUtils.Views
             app?.ShowToast(LocalizationService.Get("Capture_OcrRunning"));
             try
             {
-                string text = await OcrService.RecognizeAsync(bitmap);
+                bool wantVisual = !copyOnly && SettingsService.Instance.Current.OcrShowColors;
+                var result = await OcrService.RecognizeDetailedAsync(bitmap, includeVisualMetadata: wantVisual);
+                string text = result.Text;
                 if (string.IsNullOrWhiteSpace(text))
                 {
                     app?.ShowToast(LocalizationService.Get("Capture_OcrEmpty"));
@@ -1360,7 +1362,12 @@ namespace CryoUtils.Views
                     return;
                 }
 
-                var window = new OcrResultWindow(text);
+                var window = new OcrResultWindow(
+                    text,
+                    bitmap,
+                    result.LanguageTag,
+                    result.StyledLines,
+                    result.MarkdownText);
                 window.Show();
                 window.Activate();
             }

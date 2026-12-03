@@ -31,6 +31,7 @@ namespace CryoUtils.Services
         private static readonly Guid IidIGraphicsCaptureItemInterop = new("3628E81B-3CAC-4C60-B7F4-23CE0E0C3356");
         private static readonly Guid IidIDirect3D11CaptureFramePoolStatics2 = new("589B103F-6BBC-5DF5-A991-02E28B3B66D5");
         private static readonly Guid IidIGraphicsCaptureSession2 = new("2C39AE40-7D2E-5044-804E-8B6799D4CF9E");
+        private static readonly Guid IidIGraphicsCaptureSession3 = new("F2CDD966-22AE-5EA1-9596-3A289344C3BE");
 
         [StructLayout(LayoutKind.Sequential)]
         public struct SizeInt32
@@ -55,7 +56,7 @@ namespace CryoUtils.Services
             public float Height;
         }
 
-        public readonly record struct OcrWordBox(string Text, System.Windows.Rect Bounds);
+        public readonly record struct OcrWordBox(string Text, System.Windows.Rect Bounds, int LineIndex = 0);
 
         public static void EnsureRoInitialized()
         {
@@ -392,11 +393,19 @@ namespace CryoUtils.Services
             return result;
         }
 
-        private static unsafe List<IntPtr> CreateOcrEngines(string? preferredLanguageTag = null)
+        private static unsafe string ReadLanguageTag(IntPtr lang)
+        {
+            if (lang == IntPtr.Zero) return "";
+            var getTag = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)Vtbl(lang)[6];
+            IntPtr hTag = IntPtr.Zero;
+            return getTag(lang, &hTag) >= 0 ? ReadAndFreeHString(hTag) : "";
+        }
+
+        private static unsafe List<(string LanguageTag, IntPtr Engine)> CreateOcrEngines(string? preferredLanguageTag = null)
         {
             IntPtr ocrStatics = GetActivationFactory("Windows.Media.Ocr.OcrEngine", IidIOcrEngineStatics);
-            var engines = new List<IntPtr>();
-            var fallbackEngines = new List<IntPtr>();
+            var engines = new List<(string LanguageTag, IntPtr Engine)>();
+            var fallbackEngines = new List<(string LanguageTag, IntPtr Engine)>();
             try
             {
                 var getAvailLangs = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)Vtbl(ocrStatics)[7];
@@ -420,32 +429,22 @@ namespace CryoUtils.Services
                                 {
                                     try
                                     {
-                                        string tag = "";
-                                        if (!string.IsNullOrWhiteSpace(preferredLanguageTag))
-                                        {
-                                            var getTag = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)Vtbl(lang)[6];
-                                            IntPtr hTag = IntPtr.Zero;
-                                            if (getTag(lang, &hTag) >= 0)
-                                            {
-                                                tag = ReadAndFreeHString(hTag);
-                                            }
-                                        }
-
+                                        string tag = ReadLanguageTag(lang);
                                         IntPtr eng = IntPtr.Zero;
                                         if (tryCreateLang(ocrStatics, lang, &eng) >= 0 && eng != IntPtr.Zero)
                                         {
                                             if (!string.IsNullOrWhiteSpace(preferredLanguageTag) &&
                                                 string.Equals(tag, preferredLanguageTag, StringComparison.OrdinalIgnoreCase))
                                             {
-                                                engines.Add(eng);
+                                                engines.Add((tag, eng));
                                             }
                                             else if (string.IsNullOrWhiteSpace(preferredLanguageTag))
                                             {
-                                                engines.Add(eng);
+                                                engines.Add((tag, eng));
                                             }
                                             else
                                             {
-                                                fallbackEngines.Add(eng);
+                                                fallbackEngines.Add((tag, eng));
                                             }
                                         }
                                     }
@@ -461,7 +460,7 @@ namespace CryoUtils.Services
                 {
                     for (int i = 0; i < fallbackEngines.Count; i++)
                     {
-                        IntPtr unused = fallbackEngines[i];
+                        IntPtr unused = fallbackEngines[i].Engine;
                         SafeRelease(ref unused);
                     }
                     return engines;
@@ -477,7 +476,19 @@ namespace CryoUtils.Services
                     IntPtr fallback = IntPtr.Zero;
                     if (tryCreateProfile(ocrStatics, &fallback) >= 0 && fallback != IntPtr.Zero)
                     {
-                        engines.Add(fallback);
+                        string profileTag = "";
+                        try
+                        {
+                            var getRecLang = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)Vtbl(fallback)[7];
+                            IntPtr recLang = IntPtr.Zero;
+                            if (getRecLang(fallback, &recLang) >= 0 && recLang != IntPtr.Zero)
+                            {
+                                try { profileTag = ReadLanguageTag(recLang); }
+                                finally { SafeRelease(ref recLang); }
+                            }
+                        }
+                        catch { }
+                        engines.Add((profileTag, fallback));
                     }
                 }
                 return engines;
@@ -497,22 +508,38 @@ namespace CryoUtils.Services
 
         public static async Task<string> RecognizeOcrAsync(byte[] bgraPixels, int width, int height, string? preferredLanguageTag = null)
         {
-            var result = await RecognizeOcrCoreAsync(bgraPixels, width, height, preferredLanguageTag, includeWords: false).ConfigureAwait(false);
+            var result = await RecognizeOcrCoreAsync(bgraPixels, width, height, preferredLanguageTag).ConfigureAwait(false);
             return result.Text;
         }
 
-        public static async Task<IReadOnlyList<OcrWordBox>> RecognizeOcrWordsAsync(byte[] bgraPixels, int width, int height, string? preferredLanguageTag = null)
-        {
-            var result = await RecognizeOcrCoreAsync(bgraPixels, width, height, preferredLanguageTag, includeWords: true).ConfigureAwait(false);
-            return result.Words;
-        }
-
-        private static async Task<(string Text, IReadOnlyList<OcrWordBox> Words)> RecognizeOcrCoreAsync(
+        public static async Task<(string Text, string LanguageTag)> RecognizeOcrDetailedAsync(
             byte[] bgraPixels,
             int width,
             int height,
-            string? preferredLanguageTag,
-            bool includeWords)
+            string? preferredLanguageTag = null)
+        {
+            var result = await RecognizeOcrCoreAsync(bgraPixels, width, height, preferredLanguageTag).ConfigureAwait(false);
+            return (result.Text, result.LanguageTag);
+        }
+
+        public static Task<(string Text, IReadOnlyList<OcrWordBox> Words, string LanguageTag)> RecognizeOcrDetailedWithWordsAsync(
+            byte[] bgraPixels,
+            int width,
+            int height,
+            string? preferredLanguageTag = null) =>
+            RecognizeOcrCoreAsync(bgraPixels, width, height, preferredLanguageTag);
+
+        public static async Task<IReadOnlyList<OcrWordBox>> RecognizeOcrWordsAsync(byte[] bgraPixels, int width, int height, string? preferredLanguageTag = null)
+        {
+            var result = await RecognizeOcrCoreAsync(bgraPixels, width, height, preferredLanguageTag).ConfigureAwait(false);
+            return result.Words;
+        }
+
+        private static async Task<(string Text, IReadOnlyList<OcrWordBox> Words, string LanguageTag)> RecognizeOcrCoreAsync(
+            byte[] bgraPixels,
+            int width,
+            int height,
+            string? preferredLanguageTag)
         {
             IntPtr softwareBitmap = CreateSoftwareBitmapFromPixels(bgraPixels, width, height);
             var engines = CreateOcrEngines(preferredLanguageTag);
@@ -525,8 +552,10 @@ namespace CryoUtils.Services
             try
             {
                 string bestText = "";
+                string bestTag = "";
+                double bestScore = double.NegativeInfinity;
                 IReadOnlyList<OcrWordBox> bestWords = Array.Empty<OcrWordBox>();
-                foreach (IntPtr eng in engines)
+                foreach (var (engTag, eng) in engines)
                 {
                     try
                     {
@@ -537,20 +566,21 @@ namespace CryoUtils.Services
                         if (res == IntPtr.Zero) continue;
                         try
                         {
-                            if (includeWords)
+                            var (candidateText, candidateWords) = ReadOcrResultWords(res, engTag);
+                            double score = OcrService.ScoreOcrCandidate(candidateText, engTag);
+                            if (candidateText.Length > 0 &&
+                                (score > bestScore ||
+                                 (Math.Abs(score - bestScore) < 0.01 && candidateText.Length > bestText.Length)))
                             {
-                                var (candidateText, candidateWords) = ReadOcrResultWords(res);
-                                if (candidateText.Length > bestText.Length ||
-                                    (bestWords.Count == 0 && candidateWords.Count > 0))
-                                {
-                                    bestText = candidateText;
-                                    bestWords = candidateWords;
-                                }
+                                bestScore = score;
+                                bestText = candidateText;
+                                bestWords = candidateWords;
+                                bestTag = engTag;
                             }
-                            else
+                            else if (bestWords.Count == 0 && candidateWords.Count > 0)
                             {
-                                string candidate = ReadOcrResultText(res);
-                                if (candidate.Length > bestText.Length) bestText = candidate;
+                                bestWords = candidateWords;
+                                bestTag = engTag;
                             }
                         }
                         finally { SafeRelease(ref res); }
@@ -559,13 +589,13 @@ namespace CryoUtils.Services
                     {
                     }
                 }
-                return (bestText.Trim(), bestWords);
+                return (bestText.Trim(), bestWords, bestTag);
             }
             finally
             {
                 for (int i = 0; i < engines.Count; i++)
                 {
-                    IntPtr eng = engines[i];
+                    IntPtr eng = engines[i].Engine;
                     SafeRelease(ref eng);
                 }
                 CloseAndRelease(ref softwareBitmap);
@@ -585,53 +615,11 @@ namespace CryoUtils.Services
             finally { SafeRelease(ref ocrStatics); }
         }
 
-        private static unsafe string ReadOcrResultText(IntPtr ocrResult)
-        {
-            var lines = new List<string>();
-            var getLines = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)Vtbl(ocrResult)[6];
-            var getFullText = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)Vtbl(ocrResult)[8];
-
-            IntPtr linesVec = IntPtr.Zero;
-            if (getLines(ocrResult, &linesVec) >= 0 && linesVec != IntPtr.Zero)
-            {
-                try
-                {
-                    var getSize = (delegate* unmanaged[Stdcall]<IntPtr, uint*, int>)Vtbl(linesVec)[7];
-                    var getAt = (delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr*, int>)Vtbl(linesVec)[6];
-                    uint count = 0;
-                    if (getSize(linesVec, &count) >= 0)
-                    {
-                        for (uint i = 0; i < count; i++)
-                        {
-                            IntPtr line = IntPtr.Zero;
-                            if (getAt(linesVec, i, &line) >= 0 && line != IntPtr.Zero)
-                            {
-                                try
-                                {
-                                    var getText = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)Vtbl(line)[7];
-                                    IntPtr hText = IntPtr.Zero;
-                                    if (getText(line, &hText) >= 0)
-                                    {
-                                        lines.Add(ReadAndFreeHString(hText));
-                                    }
-                                }
-                                finally { SafeRelease(ref line); }
-                            }
-                        }
-                    }
-                }
-                finally { SafeRelease(ref linesVec); }
-            }
-
-            if (lines.Count > 0) return string.Join(Environment.NewLine, lines);
-            IntPtr hFull = IntPtr.Zero;
-            return getFullText(ocrResult, &hFull) >= 0 ? ReadAndFreeHString(hFull) : "";
-        }
-
-        private static unsafe (string Text, List<OcrWordBox> Words) ReadOcrResultWords(IntPtr ocrResult)
+        private static unsafe (string Text, List<OcrWordBox> Words) ReadOcrResultWords(IntPtr ocrResult, string languageTag)
         {
             var lines = new List<string>();
             var words = new List<OcrWordBox>();
+            bool isRtl = OcrService.IsRtlLanguageTag(languageTag);
             var getLines = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)Vtbl(ocrResult)[6];
             var getFullText = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)Vtbl(ocrResult)[8];
 
@@ -652,13 +640,7 @@ namespace CryoUtils.Services
                             {
                                 try
                                 {
-                                    var getLineText = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)Vtbl(line)[7];
-                                    IntPtr hLine = IntPtr.Zero;
-                                    if (getLineText(line, &hLine) >= 0)
-                                    {
-                                        lines.Add(ReadAndFreeHString(hLine));
-                                    }
-
+                                    var lineWords = new List<OcrWordBox>();
                                     var getWords = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)Vtbl(line)[6];
                                     IntPtr wordsVec = IntPtr.Zero;
                                     if (getWords(line, &wordsVec) >= 0 && wordsVec != IntPtr.Zero)
@@ -686,7 +668,9 @@ namespace CryoUtils.Services
                                                                 string wt = ReadAndFreeHString(hWord);
                                                                 if (!string.IsNullOrWhiteSpace(wt) && r.Width > 0 && r.Height > 0)
                                                                 {
-                                                                    words.Add(new OcrWordBox(wt, new System.Windows.Rect(r.X, r.Y, r.Width, r.Height)));
+                                                                    var box = new OcrWordBox(wt, new System.Windows.Rect(r.X, r.Y, r.Width, r.Height), (int)i);
+                                                                    lineWords.Add(box);
+                                                                    words.Add(box);
                                                                 }
                                                             }
                                                             else if (hWord != IntPtr.Zero)
@@ -700,6 +684,22 @@ namespace CryoUtils.Services
                                             }
                                         }
                                         finally { SafeRelease(ref wordsVec); }
+                                    }
+
+                                    string lineText = OcrService.BuildLogicalLineText(lineWords, isRtl);
+                                    if (string.IsNullOrWhiteSpace(lineText))
+                                    {
+                                        var getLineText = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)Vtbl(line)[7];
+                                        IntPtr hLine = IntPtr.Zero;
+                                        if (getLineText(line, &hLine) >= 0)
+                                        {
+                                            lineText = ReadAndFreeHString(hLine);
+                                        }
+                                    }
+
+                                    if (!string.IsNullOrWhiteSpace(lineText))
+                                    {
+                                        lines.Add(lineText);
                                     }
                                 }
                                 finally { SafeRelease(ref line); }
@@ -835,6 +835,26 @@ namespace CryoUtils.Services
         }
 
         // ==================== Windows.Graphics.Capture ====================
+        public static unsafe IntPtr CreateCaptureItemForWindow(IntPtr hwnd, out SizeInt32 size)
+        {
+            IntPtr interop = GetActivationFactory("Windows.Graphics.Capture.GraphicsCaptureItem", IidIGraphicsCaptureItemInterop);
+            try
+            {
+                // IGraphicsCaptureItemInterop::CreateForWindow is vtable slot 3.
+                var createForWindow = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, Guid*, IntPtr*, int>)Vtbl(interop)[3];
+                Guid iid = IidIGraphicsCaptureItem;
+                IntPtr item = IntPtr.Zero;
+                Marshal.ThrowExceptionForHR(createForWindow(interop, hwnd, &iid, &item));
+
+                SizeInt32 sz = default;
+                var getSize = (delegate* unmanaged[Stdcall]<IntPtr, SizeInt32*, int>)Vtbl(item)[7];
+                getSize(item, &sz);
+                size = sz;
+                return item;
+            }
+            finally { SafeRelease(ref interop); }
+        }
+
         public static unsafe IntPtr CreateCaptureItemForMonitor(IntPtr hMonitor, out SizeInt32 size)
         {
             IntPtr interop = GetActivationFactory("Windows.Graphics.Capture.GraphicsCaptureItem", IidIGraphicsCaptureItemInterop);
@@ -882,7 +902,11 @@ namespace CryoUtils.Services
             remove(framePool, token);
         }
 
-        public static unsafe IntPtr CreateCaptureSession(IntPtr framePool, IntPtr captureItem)
+        public static unsafe IntPtr CreateCaptureSession(
+            IntPtr framePool,
+            IntPtr captureItem,
+            bool hideBorder = true,
+            bool includeCursor = true)
         {
             var create = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr*, int>)Vtbl(framePool)[10];
             IntPtr session = IntPtr.Zero;
@@ -894,10 +918,26 @@ namespace CryoUtils.Services
                 try
                 {
                     var putCursor = (delegate* unmanaged[Stdcall]<IntPtr, byte, int>)Vtbl(session2)[7];
-                    putCursor(session2, 1);
+                    putCursor(session2, includeCursor ? (byte)1 : (byte)0);
                 }
                 catch { }
                 SafeRelease(ref session2);
+            }
+
+            if (hideBorder)
+            {
+                IntPtr session3 = QueryInterface(session, IidIGraphicsCaptureSession3);
+                if (session3 != IntPtr.Zero)
+                {
+                    try
+                    {
+                        // IGraphicsCaptureSession3::put_IsBorderRequired(false) hides the yellow WGC border on Win 11+.
+                        var putBorder = (delegate* unmanaged[Stdcall]<IntPtr, byte, int>)Vtbl(session3)[7];
+                        putBorder(session3, 0);
+                    }
+                    catch { }
+                    SafeRelease(ref session3);
+                }
             }
             return session;
         }

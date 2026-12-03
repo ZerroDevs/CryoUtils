@@ -23,6 +23,8 @@ namespace CryoUtils.Services.Recording
 
         public int Fps { get; init; } = 30;
         public string Resolution { get; init; } = "Source";
+        public string Codec { get; init; } = "H264";
+        public string SourceMode { get; init; } = "Region";
         public RecorderQuality Quality { get; init; } = RecorderQuality.Medium;
         public int BitrateMbps { get; init; } = 0;
         public int MaxSeconds { get; init; } = 300;
@@ -35,13 +37,17 @@ namespace CryoUtils.Services.Recording
         public bool KeystrokeHud { get; init; }
         public bool WebcamBubble { get; init; }
         public bool TrimBeforeSave { get; init; } = true;
+        public bool HideBorder { get; init; } = true;
+        public bool AudioAppOnly { get; init; }
+        public int TargetSizeMb { get; init; }
+        public bool ShowHud { get; init; }
         public int ReplaySeconds { get; init; } = 30;
         public string ReplayMonitor { get; init; } = "Primary";
         public string ReplayHotkeyModifiers { get; init; } = "Ctrl+Shift";
         public string ReplayHotkeyKey { get; init; } = "R";
         public long ReplayDiskBudgetBytes { get; init; }
 
-        public int NormalizedFps => Fps >= 60 ? 60 : 30;
+        public int NormalizedFps => Math.Clamp(Fps, 15, 240);
 
         public int NormalizedMaxSeconds => MaxSeconds switch
         {
@@ -57,10 +63,20 @@ namespace CryoUtils.Services.Recording
 
         public static RecordingOptions FromSettings(AppSettings settings)
         {
+            int resolvedFps = settings.RecorderFps <= 0
+                ? ScreenCaptureService.GetMonitorRefreshRateHz()
+                : Math.Clamp(settings.RecorderFps, 15, 240);
+
             return new RecordingOptions
             {
-                Fps = settings.RecorderFps >= 60 ? 60 : 30,
+                Fps = resolvedFps,
                 Resolution = settings.RecorderResolution,
+                Codec = string.Equals(settings.RecorderCodec, "HEVC", StringComparison.OrdinalIgnoreCase)
+                    ? "HEVC"
+                    : "H264",
+                SourceMode = string.Equals(settings.RecorderSourceMode, "ActiveWindow", StringComparison.OrdinalIgnoreCase)
+                    ? "ActiveWindow"
+                    : "Region",
                 Quality = ParseQuality(settings.RecorderQuality),
                 BitrateMbps = Math.Clamp(settings.RecorderBitrateMbps, 0, 100),
                 MaxSeconds = Math.Clamp(settings.MaxRecordingSeconds, 60, 3600),
@@ -73,6 +89,10 @@ namespace CryoUtils.Services.Recording
                 KeystrokeHud = settings.RecorderKeystrokeHud,
                 WebcamBubble = settings.RecorderWebcam,
                 TrimBeforeSave = settings.RecorderTrimBeforeSave,
+                HideBorder = settings.RecorderHideBorder,
+                AudioAppOnly = settings.RecorderAudioAppOnly,
+                TargetSizeMb = Math.Clamp(settings.RecorderTargetSizeMb, 0, 500),
+                ShowHud = settings.RecorderShowHud,
                 ReplaySeconds = Math.Clamp(
                     settings.ReplaySeconds,
                     MinimumReplaySeconds,
@@ -117,15 +137,17 @@ namespace CryoUtils.Services.Recording
                 return BitrateMbps * 1_000_000;
             }
 
-            // Keep the curve restrained enough for software H.264 fallback.
+            // Keep the curve restrained enough for software H.264 fallback while scaling smoothly for high FPS.
             double bitsPerPixel = Quality switch
             {
                 RecorderQuality.Low => 0.06,
                 RecorderQuality.High => 0.16,
                 _ => 0.10
             };
-            long computed = (long)(width * (double)height * NormalizedFps * bitsPerPixel);
-            return (int)Math.Clamp(computed, 2_000_000, 60_000_000);
+            double fpsScale = Math.Pow(NormalizedFps / 30.0, 0.72);
+            double codecScale = string.Equals(Codec, "HEVC", StringComparison.OrdinalIgnoreCase) ? 0.65 : 1.0;
+            long computed = (long)(width * (double)height * 30.0 * fpsScale * bitsPerPixel * codecScale);
+            return (int)Math.Clamp(computed, 2_000_000, 90_000_000);
         }
 
         public static RecorderQuality ParseQuality(string? value)

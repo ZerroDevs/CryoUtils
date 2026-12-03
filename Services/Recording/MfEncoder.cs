@@ -16,6 +16,7 @@ namespace CryoUtils.Services.Recording
         private const int AudioBytesPerFrame = AudioChannels * 2;
         private readonly object _gate = new();
         private IMFSinkWriter? _writer;
+        private IMFDXGIDeviceManager? _dxgiManager;
         private AacMftEncoder? _aac;
         private uint _videoStream;
         private uint _audioStream;
@@ -23,12 +24,15 @@ namespace CryoUtils.Services.Recording
         private int _height;
         private int _fps;
         private bool _audioEnabled;
+        private bool _dxgiSurfaceActive;
         private bool _began;
         private bool _finalized;
         private long _lastVideoTime = -1;
         private long _lastAudioTime = -1;
 
         public bool HasAudio => _audioEnabled;
+        public bool IsDirectGpuSurfaceActive => _dxgiSurfaceActive;
+        public string ActiveCodec { get; private set; } = "H264";
         public string? LastError { get; private set; }
         public string Path { get; }
         public int Width => _width;
@@ -50,12 +54,23 @@ namespace CryoUtils.Services.Recording
             }
         }
 
-        public MfEncoder(string path, int width, int height, int fps, int bitrate, bool includeAudio)
+        public MfEncoder(
+            string path,
+            int width,
+            int height,
+            int fps,
+            int bitrate,
+            bool includeAudio,
+            string codec = "H264",
+            IntPtr d3d11Device = default)
         {
             Path = path;
             _width = Math.Max(2, width & ~1);
             _height = Math.Max(2, height & ~1);
-            _fps = Math.Clamp(fps, 15, 60);
+            _fps = Math.Clamp(fps, 15, 240);
+            string normalizedCodec = string.Equals(codec, "HEVC", StringComparison.OrdinalIgnoreCase)
+                ? "HEVC"
+                : "H264";
 
             string? directory = System.IO.Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(directory))
@@ -63,7 +78,7 @@ namespace CryoUtils.Services.Recording
                 Directory.CreateDirectory(directory);
             }
 
-            RunOnMta(() => OpenWithFallback(includeAudio, bitrate));
+            RunOnMta(() => OpenWithFallback(includeAudio, bitrate, normalizedCodec, d3d11Device));
         }
 
         private static void RunOnMta(Action action)
@@ -93,64 +108,97 @@ namespace CryoUtils.Services.Recording
             }
         }
 
-        private void OpenWithFallback(bool includeAudio, int bitrate)
+        private void OpenWithFallback(bool includeAudio, int bitrate, string codec, IntPtr d3d11Device)
         {
-            try
+            var attempts = new System.Collections.Generic.List<(string Codec, bool Hardware, bool Dxgi, bool Audio)>();
+            if (d3d11Device != IntPtr.Zero)
             {
-                Open(includeAudio, useHardware: true, bitrate);
+                attempts.Add((codec, true, true, includeAudio));
             }
-            catch (Exception first)
+            attempts.Add((codec, true, false, includeAudio));
+            if (!string.Equals(codec, "H264", StringComparison.OrdinalIgnoreCase))
             {
-                LastError = first.Message;
-                CloseWriter();
-                TryDelete(Path);
+                if (d3d11Device != IntPtr.Zero)
+                {
+                    attempts.Add(("H264", true, true, includeAudio));
+                }
+                attempts.Add(("H264", true, false, includeAudio));
+            }
+            attempts.Add(("H264", false, false, includeAudio));
+            if (includeAudio)
+            {
+                attempts.Add(("H264", false, false, false));
+            }
+
+            Exception? lastEx = null;
+            foreach (var attempt in attempts)
+            {
                 try
                 {
-                    Open(includeAudio, useHardware: false, bitrate);
+                    Open(
+                        attempt.Audio,
+                        attempt.Hardware,
+                        bitrate,
+                        attempt.Codec,
+                        attempt.Dxgi ? d3d11Device : IntPtr.Zero);
+                    return;
                 }
-                catch (Exception second)
+                catch (Exception ex)
                 {
-                    LastError = second.Message;
+                    lastEx = ex;
+                    LastError = ex.Message;
                     CloseWriter();
                     TryDelete(Path);
-                    if (!includeAudio)
-                    {
-                        throw;
-                    }
-
-                    // Audio is optional. A failed AAC stream must not leave the
-                    // writer with a stream that has no input type.
-                    try
-                    {
-                        Open(includeAudio: false, useHardware: false, bitrate);
-                    }
-                    catch
-                    {
-                        LastError = second.Message;
-                        CloseWriter();
-                        TryDelete(Path);
-                        throw;
-                    }
                 }
+            }
+
+            if (lastEx != null)
+            {
+                throw lastEx;
             }
         }
 
-        private void Open(bool includeAudio, bool useHardware, int bitrate)
+        private void Open(bool includeAudio, bool useHardware, int bitrate, string codec, IntPtr d3d11Device)
         {
             _audioEnabled = false;
+            _dxgiSurfaceActive = false;
             _began = false;
             _finalized = false;
             _lastVideoTime = -1;
             _lastAudioTime = -1;
+            ActiveCodec = codec;
             IMFAttributes? attributes = null;
             try
             {
-                if (useHardware)
+                if (useHardware || d3d11Device != IntPtr.Zero)
                 {
-                    int hr = MfApi.MFCreateAttributes(out attributes, 1);
+                    int hr = MfApi.MFCreateAttributes(out attributes, 2);
                     if (hr >= 0 && attributes != null)
                     {
-                        attributes.SetUInt32(MfGuids.MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+                        if (useHardware)
+                        {
+                            attributes.SetUInt32(MfGuids.MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+                        }
+
+                        if (d3d11Device != IntPtr.Zero)
+                        {
+                            int dmHr = MfApi.MFCreateDXGIDeviceManager(out uint resetToken, out var manager);
+                            if (dmHr >= 0 && manager != null)
+                            {
+                                int resetHr = manager.ResetDevice(d3d11Device, resetToken);
+                                if (resetHr >= 0)
+                                {
+                                    _dxgiManager = manager;
+                                    Guid key = MfGuids.MF_SINK_WRITER_D3D_MANAGER;
+                                    attributes.SetUnknown(ref key, manager);
+                                    _dxgiSurfaceActive = true;
+                                }
+                                else
+                                {
+                                    ReleaseCom(manager);
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -158,10 +206,10 @@ namespace CryoUtils.Services.Recording
                 Marshal.ThrowExceptionForHR(result);
                 _writer = writer;
 
-                var outputVideo = CreateVideoType(bitrate);
+                var outputVideo = CreateVideoType(bitrate, codec);
                 result = _writer.AddStream(outputVideo, out _videoStream);
                 Marshal.ThrowExceptionForHR(result);
-                var inputVideo = CreateVideoInputType();
+                var inputVideo = CreateVideoInputType(_dxgiSurfaceActive);
                 result = _writer.SetInputMediaType(_videoStream, inputVideo, null);
                 Marshal.ThrowExceptionForHR(result);
                 ReleaseCom(outputVideo);
@@ -209,12 +257,16 @@ namespace CryoUtils.Services.Recording
             }
         }
 
-        private IMFMediaType CreateVideoType(int bitrate)
+        private IMFMediaType CreateVideoType(int bitrate, string codec)
         {
             int result = MfApi.MFCreateMediaType(out var type);
             Marshal.ThrowExceptionForHR(result);
             type.SetGuid(MfGuids.MF_MT_MAJOR_TYPE, MfGuids.MFMediaType_Video);
-            type.SetGuid(MfGuids.MF_MT_SUBTYPE, MfGuids.MFVideoFormat_H264);
+            type.SetGuid(
+                MfGuids.MF_MT_SUBTYPE,
+                string.Equals(codec, "HEVC", StringComparison.OrdinalIgnoreCase)
+                    ? MfGuids.MFVideoFormat_HEVC
+                    : MfGuids.MFVideoFormat_H264);
             type.SetUInt32(MfGuids.MF_MT_AVG_BITRATE, (uint)Math.Max(1_000_000, bitrate));
             type.SetUInt32(MfGuids.MF_MT_INTERLACE_MODE, 2);
             type.SetUInt64(MfGuids.MF_MT_FRAME_SIZE, ((ulong)(uint)_width << 32) | (uint)_height);
@@ -224,17 +276,75 @@ namespace CryoUtils.Services.Recording
             return type;
         }
 
-        private IMFMediaType CreateVideoInputType()
+        private IMFMediaType CreateVideoInputType(bool useDxgiArgb)
         {
             int result = MfApi.MFCreateMediaType(out var type);
             Marshal.ThrowExceptionForHR(result);
             type.SetGuid(MfGuids.MF_MT_MAJOR_TYPE, MfGuids.MFMediaType_Video);
-            type.SetGuid(MfGuids.MF_MT_SUBTYPE, MfGuids.MFVideoFormat_RGB32);
+            type.SetGuid(
+                MfGuids.MF_MT_SUBTYPE,
+                useDxgiArgb ? MfGuids.MFVideoFormat_ARGB32 : MfGuids.MFVideoFormat_RGB32);
             type.SetUInt32(MfGuids.MF_MT_INTERLACE_MODE, 2);
             type.SetUInt64(MfGuids.MF_MT_FRAME_SIZE, ((ulong)(uint)_width << 32) | (uint)_height);
             type.SetUInt64(MfGuids.MF_MT_FRAME_RATE, ((ulong)(uint)_fps << 32) | 1);
             type.SetUInt64(MfGuids.MF_MT_PIXEL_ASPECT_RATIO, (1UL << 32) | 1);
             return type;
+        }
+
+        public void WriteVideoSurface(IntPtr d3d11Texture2D, long timeTicks)
+        {
+            if (d3d11Texture2D == IntPtr.Zero || !_dxgiSurfaceActive)
+            {
+                return;
+            }
+
+            lock (_gate)
+            {
+                if (_writer == null || _finalized)
+                {
+                    return;
+                }
+
+                long time = Math.Max(0, timeTicks);
+                if (_lastVideoTime >= 0 && time <= _lastVideoTime)
+                {
+                    time = _lastVideoTime + (10_000_000L / _fps);
+                }
+
+                long duration = Math.Max(1, 10_000_000L / _fps);
+                Guid iid = MfGuids.ID3D11Texture2D_IID;
+                int result = MfApi.MFCreateDXGISurfaceBuffer(ref iid, d3d11Texture2D, 0, false, out var buffer);
+                Marshal.ThrowExceptionForHR(result);
+                try
+                {
+                    if (buffer is IMF2DBuffer buf2d && buf2d.GetContiguousLength(out uint len) >= 0 && len > 0)
+                    {
+                        buffer.SetCurrentLength(len);
+                    }
+
+                    result = MfApi.MFCreateSample(out var sample);
+                    Marshal.ThrowExceptionForHR(result);
+                    try
+                    {
+                        sample.AddBuffer(buffer);
+                        sample.SetSampleTime(time);
+                        sample.SetSampleDuration(duration);
+                        result = _writer.WriteSample(_videoStream, sample);
+                        Marshal.ThrowExceptionForHR(result);
+                    }
+                    finally
+                    {
+                        ReleaseCom(sample);
+                    }
+                }
+                finally
+                {
+                    ReleaseCom(buffer);
+                }
+
+                _lastVideoTime = time;
+                FramesWritten++;
+            }
         }
 
         public void WriteVideo(byte[] bgra, long timeTicks)
@@ -431,6 +541,9 @@ namespace CryoUtils.Services.Recording
 
             ReleaseCom(_writer);
             _writer = null;
+            ReleaseCom(_dxgiManager);
+            _dxgiManager = null;
+            _dxgiSurfaceActive = false;
             _aac?.Dispose();
             _aac = null;
             _began = false;

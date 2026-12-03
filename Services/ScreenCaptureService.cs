@@ -23,6 +23,31 @@ namespace CryoUtils.Services
 
     public static class ScreenCaptureService
     {
+        public static int GetMonitorRefreshRateHz(string? deviceName = null)
+        {
+            try
+            {
+                var dm = new NativeMethods.DEVMODEW
+                {
+                    dmDeviceName = "",
+                    dmFormName = "",
+                    dmSize = (ushort)System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.DEVMODEW>()
+                };
+                if (NativeMethods.EnumDisplaySettingsW(
+                        string.IsNullOrWhiteSpace(deviceName) ? null : deviceName,
+                        NativeMethods.ENUM_CURRENT_SETTINGS,
+                        ref dm) &&
+                    dm.dmDisplayFrequency > 1)
+                {
+                    return Math.Clamp((int)dm.dmDisplayFrequency, 15, 240);
+                }
+            }
+            catch
+            {
+            }
+
+            return 60;
+        }
         private const string CaptureFilePrefix = "CryoUtils_";
 
         public static IReadOnlyList<MonitorInfo> GetMonitors()
@@ -139,6 +164,13 @@ namespace CryoUtils.Services
             int width = Math.Max(1, region.Width);
             int height = Math.Max(1, region.Height);
 
+            if (SettingsService.Instance.Current.UseWgcScreenshotEngine &&
+                TryCaptureRegionWgc(region, includeCursor, out BitmapSource? wgcBitmap) &&
+                wgcBitmap != null)
+            {
+                return wgcBitmap;
+            }
+
             if (TryCaptureRegionZeroCopy(region.Left, region.Top, width, height, includeCursor, out BitmapSource? direct) &&
                 direct != null)
             {
@@ -192,6 +224,238 @@ namespace CryoUtils.Services
             finally
             {
                 bitmap.UnlockBits(data);
+            }
+        }
+
+        private static bool TryCaptureRegionWgc(NativeMethods.RECT region, bool includeCursor, out BitmapSource? result)
+        {
+            result = null;
+            try
+            {
+                var monitors = GetMonitors();
+                MonitorInfo? target = null;
+                foreach (var m in monitors)
+                {
+                    if (region.Left >= m.Bounds.Left &&
+                        region.Top >= m.Bounds.Top &&
+                        region.Right <= m.Bounds.Right &&
+                        region.Bottom <= m.Bounds.Bottom)
+                    {
+                        target = m;
+                        break;
+                    }
+                }
+
+                if (target == null || target.Handle == IntPtr.Zero)
+                {
+                    return false;
+                }
+
+                IntPtr item = WinRtBridge.CreateCaptureItemForMonitor(target.Handle, out var size);
+                if (item == IntPtr.Zero)
+                {
+                    return false;
+                }
+
+                try
+                {
+                    int w = size.Width > 0 ? size.Width : Math.Max(1, target.Bounds.Width);
+                    int h = size.Height > 0 ? size.Height : Math.Max(1, target.Bounds.Height);
+                    if (!TryCaptureWgcItem(item, w, h, includeCursor, out byte[]? pixels, out int capW, out int capH) ||
+                        pixels == null)
+                    {
+                        return false;
+                    }
+
+                    try
+                    {
+                        var full = BitmapSource.Create(
+                            capW,
+                            capH,
+                            96,
+                            96,
+                            PixelFormats.Bgra32,
+                            null,
+                            pixels,
+                            capW * 4);
+                        full.Freeze();
+
+                        int x = Math.Clamp(region.Left - target.Bounds.Left, 0, Math.Max(0, capW - 1));
+                        int y = Math.Clamp(region.Top - target.Bounds.Top, 0, Math.Max(0, capH - 1));
+                        int cw = Math.Clamp(region.Width, 1, Math.Max(1, capW - x));
+                        int ch = Math.Clamp(region.Height, 1, Math.Max(1, capH - y));
+                        result = (x == 0 && y == 0 && cw == capW && ch == capH)
+                            ? full
+                            : Crop(full, new Int32Rect(x, y, cw, ch));
+                        return true;
+                    }
+                    finally
+                    {
+                        System.Buffers.ArrayPool<byte>.Shared.Return(pixels);
+                    }
+                }
+                finally
+                {
+                    WinRtBridge.SafeRelease(ref item);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool TryCaptureWindowWgc(IntPtr hwnd, bool includeCursor, out BitmapSource? result)
+        {
+            result = null;
+            if (hwnd == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            try
+            {
+                IntPtr item = WinRtBridge.CreateCaptureItemForWindow(hwnd, out var size);
+                if (item == IntPtr.Zero || size.Width <= 0 || size.Height <= 0)
+                {
+                    if (item != IntPtr.Zero) WinRtBridge.SafeRelease(ref item);
+                    return false;
+                }
+
+                try
+                {
+                    if (!TryCaptureWgcItem(item, size.Width, size.Height, includeCursor, out byte[]? pixels, out int capW, out int capH) ||
+                        pixels == null)
+                    {
+                        return false;
+                    }
+
+                    try
+                    {
+                        var bmp = BitmapSource.Create(
+                            capW,
+                            capH,
+                            96,
+                            96,
+                            PixelFormats.Bgra32,
+                            null,
+                            pixels,
+                            capW * 4);
+                        bmp.Freeze();
+                        result = bmp;
+                        return true;
+                    }
+                    finally
+                    {
+                        System.Buffers.ArrayPool<byte>.Shared.Return(pixels);
+                    }
+                }
+                finally
+                {
+                    WinRtBridge.SafeRelease(ref item);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool TryCaptureWgcItem(
+            IntPtr item,
+            int width,
+            int height,
+            bool includeCursor,
+            out byte[]? pixels,
+            out int outWidth,
+            out int outHeight)
+        {
+            pixels = null;
+            outWidth = width;
+            outHeight = height;
+
+            var device = Services.Recording.WgcCaptureEngine.CreateDevice(width, height);
+            IntPtr d3dWinRt = device.DevicePtr;
+            IntPtr rawD3d = device.RawD3dDevice;
+            var readback = device.Readback;
+            IntPtr framePool = IntPtr.Zero;
+            IntPtr session = IntPtr.Zero;
+            WinRtBridge.AgileTypedEventHandler? handler = null;
+            long token = 0;
+
+            try
+            {
+                var size = new WinRtBridge.SizeInt32 { Width = width, Height = height };
+                framePool = WinRtBridge.CreateFreeThreadedFramePool(d3dWinRt, 2, size);
+                session = WinRtBridge.CreateCaptureSession(
+                    framePool,
+                    item,
+                    hideBorder: SettingsService.Instance.Current.RecorderHideBorder,
+                    includeCursor: includeCursor);
+
+                using var gotFrame = new System.Threading.ManualResetEventSlim(false);
+                byte[]? captured = null;
+                int capW = width;
+                int capH = height;
+
+                handler = new WinRtBridge.AgileTypedEventHandler(() =>
+                {
+                    if (gotFrame.IsSet)
+                    {
+                        return;
+                    }
+
+                    IntPtr frame = WinRtBridge.TryGetNextCaptureFrame(framePool);
+                    if (frame == IntPtr.Zero)
+                    {
+                        return;
+                    }
+
+                    IntPtr surface = IntPtr.Zero;
+                    try
+                    {
+                        surface = WinRtBridge.GetCaptureFrameSurface(frame);
+                        if (surface != IntPtr.Zero &&
+                            readback != null &&
+                            readback.TryRead(surface, out var px, out int pw, out int ph))
+                        {
+                            captured = px;
+                            capW = pw;
+                            capH = ph;
+                            gotFrame.Set();
+                        }
+                    }
+                    finally
+                    {
+                        WinRtBridge.SafeRelease(ref surface);
+                        WinRtBridge.CloseAndRelease(ref frame);
+                    }
+                });
+
+                token = WinRtBridge.AddFrameArrivedHandler(framePool, handler.ComPointer);
+                WinRtBridge.StartCaptureSession(session);
+                if (!gotFrame.Wait(650) || captured == null)
+                {
+                    return false;
+                }
+
+                pixels = captured;
+                outWidth = capW;
+                outHeight = capH;
+                return true;
+            }
+            finally
+            {
+                WinRtBridge.RemoveFrameArrivedHandler(framePool, token);
+                WinRtBridge.CloseAndRelease(ref session);
+                WinRtBridge.CloseAndRelease(ref framePool);
+                handler?.Dispose();
+                readback?.Dispose();
+                WinRtBridge.CloseAndRelease(ref d3dWinRt);
+                if (rawD3d != IntPtr.Zero)
+                {
+                    System.Runtime.InteropServices.Marshal.Release(rawD3d);
+                }
             }
         }
 
@@ -430,6 +694,13 @@ namespace CryoUtils.Services
             if (right <= left || bottom <= top)
             {
                 return null;
+            }
+
+            if (SettingsService.Instance.Current.UseWgcScreenshotEngine &&
+                TryCaptureWindowWgc(hwnd, includeCursor, out BitmapSource? wgcWin) &&
+                wgcWin != null)
+            {
+                return wgcWin;
             }
 
             return CaptureRegion(new NativeMethods.RECT

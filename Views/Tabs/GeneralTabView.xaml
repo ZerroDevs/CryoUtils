@@ -5,7 +5,21 @@
         <Border BorderBrush="{DynamicResource DividerBrush}" BorderThickness="0,0,0,1" Padding="0,0,0,12" Margin="0,0,0,12">
             <StackPanel>
                 <TextBlock Text="{DynamicResource Nav_General}" Style="{StaticResource PageTitle}"/>
-                <TextBlock Text="{DynamicResource General_Subtitle}" Style="{StaticResource BodyText}" Margin="0,3,0,0"/>
+                <TextBlock Text="{DynamicResource General_Subtitle}" Style="{StaticResource BodyText}" Margin="0,3,0,5"/>
+                <WrapPanel x:Name="HealthPillsPanel">
+                    <Border x:Name="PillStartup" Background="{DynamicResource InsetBackgroundBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1" CornerRadius="3" Padding="5,1" Margin="0,0,4,2">
+                        <TextBlock x:Name="TxtPillStartup" FontSize="10" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                    </Border>
+                    <Border x:Name="PillAdmin" Background="{DynamicResource InsetBackgroundBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1" CornerRadius="3" Padding="5,1" Margin="0,0,4,2">
+                        <TextBlock x:Name="TxtPillAdmin" FontSize="10" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                    </Border>
+                    <Border x:Name="PillOcr" Background="{DynamicResource InsetBackgroundBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1" CornerRadius="3" Padding="5,1" Margin="0,0,4,2">
+                        <TextBlock x:Name="TxtPillOcr" FontSize="10" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                    </Border>
+                    <Border x:Name="PillHotkeys" Background="{DynamicResource InsetBackgroundBrush}" BorderBrush="{DynamicResource DividerBrush}" BorderThickness="1" CornerRadius="3" Padding="5,1" Margin="0,0,0,2">
+                        <TextBlock x:Name="TxtPillHotkeys" FontSize="10" Foreground="{DynamicResource TextSecondaryBrush}"/>
+                    </Border>
+                </WrapPanel>
             </StackPanel>
         </Border>
 
@@ -69,7 +83,10 @@
 
                 <TextBlock Text="{DynamicResource General_PrefsTitle}" Style="{StaticResource SectionTitle}" Margin="0,2,0,8"/>
                 <CheckBox x:Name="ChkStartWithWindows" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource General_Startup}" Checked="Setting_Changed" Unchecked="Setting_Changed"/>
-                <TextBlock Text="{DynamicResource General_StartupDesc}" Style="{StaticResource MutedText}" Margin="24,2,0,8"/>
+                <TextBlock Text="{DynamicResource General_StartupDesc}" Style="{StaticResource MutedText}" Margin="24,2,0,4"/>
+                <CheckBox x:Name="ChkStartWithWindowsAdmin" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource General_StartupAdmin}" FontSize="11.5" Margin="24,2,0,0" Checked="Setting_Changed" Unchecked="Setting_Changed"/>
+                <TextBlock Text="{DynamicResource General_StartupAdminDesc}" Style="{StaticResource MutedText}" FontSize="10.5" Margin="48,2,0,6"/>
+                <TextBlock x:Name="TxtStartupAdminHint" Text="{DynamicResource General_StartupAdminCompatHint}" Foreground="#F59E0B" FontSize="11" TextWrapping="Wrap" Margin="24,0,0,8" Visibility="Collapsed"/>
                 <CheckBox x:Name="ChkLaunchBackground" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource General_Background}" Checked="Setting_Changed" Unchecked="Setting_Changed"/>
                 <TextBlock Text="{DynamicResource General_BackgroundDesc}" Style="{StaticResource MutedText}" Margin="24,2,0,8"/>
                 <CheckBox x:Name="ChkAnchorToTray" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource General_AnchorToTray}" Checked="Setting_Changed" Unchecked="Setting_Changed"/>

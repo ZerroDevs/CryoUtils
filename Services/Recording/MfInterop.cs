@@ -31,7 +31,9 @@ namespace CryoUtils.Services.Recording
         public static readonly Guid MFMediaType_Video = new("73646976-0000-0010-8000-00AA00389B71");
         public static readonly Guid MFMediaType_Audio = new("73647561-0000-0010-8000-00AA00389B71");
         public static readonly Guid MFVideoFormat_H264 = new("34363248-0000-0010-8000-00AA00389B71");
+        public static readonly Guid MFVideoFormat_HEVC = new("36435645-0000-0010-8000-00AA00389B71");
         public static readonly Guid MFVideoFormat_RGB32 = new("00000016-0000-0010-8000-00AA00389B71");
+        public static readonly Guid MFVideoFormat_ARGB32 = new("00000015-0000-0010-8000-00AA00389B71");
         public static readonly Guid MFAudioFormat_AAC = new("000000A6-0000-0010-8000-00AA00389B71");
         public static readonly Guid MFAudioFormat_ADTS = new("00001610-0000-0010-8000-00AA00389B71");
         public static readonly Guid MFAudioFormat_PCM = new("00000001-0000-0010-8000-00AA00389B71");
@@ -39,6 +41,8 @@ namespace CryoUtils.Services.Recording
         public static readonly Guid MFVideoFormat_NV12 = new("3231564E-0000-0010-8000-00AA00389B71");
 
         public static readonly Guid MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS = new("a634a91c-822b-41b9-a494-4de4643612b0");
+        public static readonly Guid MF_SINK_WRITER_D3D_MANAGER = new("aa820b27-e665-4e0e-8973-8484f3d6c873");
+        public static readonly Guid ID3D11Texture2D_IID = new("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
         public static readonly Guid MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING = new("fb394f3d-ccf1-42ee-bbb3-f9b845d56e1d");
         public static readonly Guid MF_PD_DURATION = new("6c990d33-bb8e-477a-8598-0d5d96fcd88a");
         public static readonly Guid MF_MT_DEFAULT_STRIDE = new("644b4e48-1e02-4516-b0eb-c01ca9d49ac6");
@@ -119,6 +123,17 @@ namespace CryoUtils.Services.Recording
 
         [DllImport("mfplat.dll", ExactSpelling = true)]
         public static extern int MFCreateSample(out IMFSample sample);
+
+        [DllImport("mfplat.dll", ExactSpelling = true)]
+        public static extern int MFCreateDXGIDeviceManager(out uint resetToken, out IMFDXGIDeviceManager deviceManager);
+
+        [DllImport("mfplat.dll", ExactSpelling = true)]
+        public static extern int MFCreateDXGISurfaceBuffer(
+            ref Guid riid,
+            IntPtr punkSurface,
+            uint uSubresourceIndex,
+            [MarshalAs(UnmanagedType.Bool)] bool fBottomUpWhenLinear,
+            out IMFMediaBuffer ppBuffer);
 
         [DllImport("mfreadwrite.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
         public static extern int MFCreateSinkWriterFromURL(
@@ -316,6 +331,34 @@ namespace CryoUtils.Services.Recording
         [PreserveSig] int GetCurrentLength(out uint length);
         [PreserveSig] int SetCurrentLength(uint length);
         [PreserveSig] int GetMaxLength(out uint length);
+    }
+
+    [ComImport]
+    [Guid("7DC9D5F9-9ED9-44EC-9BBF-0600BB589FBB")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IMF2DBuffer
+    {
+        [PreserveSig] int Lock2D(out IntPtr scanline0, out int pitch);
+        [PreserveSig] int Unlock2D();
+        [PreserveSig] int GetScanline0AndPitch(out IntPtr scanline0, out int pitch);
+        [PreserveSig] int IsContiguousFormat([MarshalAs(UnmanagedType.Bool)] out bool contiguous);
+        [PreserveSig] int GetContiguousLength(out uint length);
+        [PreserveSig] int ContiguousCopyTo(IntPtr destBuffer, uint destSize);
+        [PreserveSig] int ContiguousCopyFrom(IntPtr srcBuffer, uint srcSize);
+    }
+
+    [ComImport]
+    [Guid("eb533d5d-2db6-40f8-97a9-494692014f07")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IMFDXGIDeviceManager
+    {
+        [PreserveSig] int CloseDeviceHandle(IntPtr hDevice);
+        [PreserveSig] int GetVideoService(IntPtr hDevice, ref Guid riid, out IntPtr ppService);
+        [PreserveSig] int LockDevice(IntPtr hDevice, ref Guid riid, out IntPtr ppUnkDevice, [MarshalAs(UnmanagedType.Bool)] bool fBlockInWait);
+        [PreserveSig] int OpenDeviceHandle(out IntPtr phDevice);
+        [PreserveSig] int ResetDevice(IntPtr pUnkDevice, uint resetToken);
+        [PreserveSig] int TestDevice(IntPtr hDevice);
+        [PreserveSig] int UnlockDevice(IntPtr hDevice, [MarshalAs(UnmanagedType.Bool)] bool fSaveState);
     }
 
     [ComImport]

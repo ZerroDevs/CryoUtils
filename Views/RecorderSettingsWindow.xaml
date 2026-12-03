@@ -60,8 +60,34 @@
                         <StackPanel Grid.Column="2">
                             <TextBlock Text="{DynamicResource Rec_Fps}" Style="{StaticResource FieldLabel}"/>
                             <ComboBox x:Name="CmbFps" Style="{StaticResource CryoComboBox}" FlowDirection="LeftToRight">
+                                <ComboBoxItem Content="{DynamicResource Rec_FpsMatchScreen}" Tag="0"/>
                                 <ComboBoxItem Content="30" Tag="30"/>
                                 <ComboBoxItem Content="{DynamicResource Rec_Fps60Target}" Tag="60"/>
+                                <ComboBoxItem Content="90" Tag="90"/>
+                                <ComboBoxItem Content="120" Tag="120"/>
+                                <ComboBoxItem Content="144" Tag="144"/>
+                                <ComboBoxItem Content="240" Tag="240"/>
+                            </ComboBox>
+                        </StackPanel>
+                    </Grid>
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="10"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel>
+                            <TextBlock Text="{DynamicResource Rec_Codec}" Style="{StaticResource FieldLabel}"/>
+                            <ComboBox x:Name="CmbCodec" Style="{StaticResource CryoComboBox}" FlowDirection="LeftToRight">
+                                <ComboBoxItem Content="H.264 (Universal)" Tag="H264"/>
+                                <ComboBoxItem Content="HEVC / H.265 (Smaller)" Tag="HEVC"/>
+                            </ComboBox>
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="{DynamicResource Rec_SourceMode}" Style="{StaticResource FieldLabel}"/>
+                            <ComboBox x:Name="CmbSourceMode" Style="{StaticResource CryoComboBox}">
+                                <ComboBoxItem Content="{DynamicResource Rec_SourceRegion}" Tag="Region"/>
+                                <ComboBoxItem Content="{DynamicResource Rec_SourceWindow}" Tag="ActiveWindow"/>
                             </ComboBox>
                         </StackPanel>
                     </Grid>
@@ -114,8 +140,10 @@
                     <Grid Margin="0,0,0,12">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="10"/>
+                            <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="12"/>
-                            <ColumnDefinition Width="140"/>
+                            <ColumnDefinition Width="130"/>
                         </Grid.ColumnDefinitions>
                         <StackPanel>
                             <TextBlock Text="{DynamicResource Rec_MaxLength}" Style="{StaticResource FieldLabel}"/>
@@ -127,12 +155,22 @@
                                 <ComboBoxItem Content="60 min" Tag="3600"/>
                             </ComboBox>
                         </StackPanel>
-                        <CheckBox x:Name="ChkTrim" Grid.Column="2" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource Rec_TrimBeforeSave}" VerticalAlignment="Bottom" Margin="0,0,0,6"/>
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Text="{DynamicResource Rec_TargetSize}" Style="{StaticResource FieldLabel}"/>
+                            <ComboBox x:Name="CmbTargetSize" Style="{StaticResource CryoComboBox}">
+                                <ComboBoxItem Content="{DynamicResource Rec_TargetSizeOff}" Tag="0"/>
+                                <ComboBoxItem Content="10 MB (Discord)" Tag="10"/>
+                                <ComboBoxItem Content="25 MB" Tag="25"/>
+                                <ComboBoxItem Content="50 MB" Tag="50"/>
+                            </ComboBox>
+                        </StackPanel>
+                        <CheckBox x:Name="ChkTrim" Grid.Column="4" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource Rec_TrimBeforeSave}" VerticalAlignment="Bottom" Margin="0,0,0,6"/>
                     </Grid>
 
                     <TextBlock Text="{DynamicResource Rec_AudioSection}" Style="{StaticResource SectionTitle}" Margin="0,0,0,6"/>
                     <CheckBox x:Name="ChkSystemAudio" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource Rec_SystemAudio}" Checked="Options_Changed" Unchecked="Options_Changed"/>
-                    <TextBlock Text="{DynamicResource Rec_SystemAudioDevice}" Style="{StaticResource FieldLabel}" Margin="22,4,0,2"/>
+                    <CheckBox x:Name="ChkAudioAppOnly" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource Rec_AudioAppOnly}" Margin="22,6,0,0"/>
+                    <TextBlock Text="{DynamicResource Rec_SystemAudioDevice}" Style="{StaticResource FieldLabel}" Margin="22,6,0,2"/>
                     <ComboBox x:Name="CmbSystemAudioDevice" Style="{StaticResource CryoComboBox}" Margin="22,0,0,0" FlowDirection="LeftToRight" AutomationProperties.Name="{DynamicResource Rec_SystemAudioDevice}"/>
                     <CheckBox x:Name="ChkMicrophone" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource Rec_Microphone}" Margin="0,9,0,0" Checked="Options_Changed" Unchecked="Options_Changed"/>
                     <TextBlock Text="{DynamicResource Rec_MicrophoneDevice}" Style="{StaticResource FieldLabel}" Margin="22,4,0,2"/>
@@ -141,6 +179,8 @@
                     <CheckBox x:Name="ChkClicks" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource Rec_Clicks}" Margin="0,7,0,0"/>
                     <CheckBox x:Name="ChkKeystrokeHud" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource Rec_KeystrokeHud}" Margin="0,7,0,0"/>
                     <CheckBox x:Name="ChkWebcam" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource Rec_Webcam}" Margin="0,7,0,0"/>
+                    <CheckBox x:Name="ChkHideBorder" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource Rec_HideBorder}" Margin="0,7,0,0"/>
+                    <CheckBox x:Name="ChkShowHud" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource Rec_ShowHud}" Margin="0,7,0,0"/>
 
                     <TextBlock Text="{DynamicResource Rec_ReplaySection}" Style="{StaticResource SectionTitle}" Margin="0,16,0,6"/>
                     <CheckBox x:Name="ChkReplay" Style="{StaticResource CryoCheckBox}" Content="{DynamicResource Rec_ReplayEnable}" Checked="ChkReplay_Changed" Unchecked="ChkReplay_Changed"/>
@@ -160,6 +200,7 @@
                             <ComboBox x:Name="CmbReplayMonitor" Style="{StaticResource CryoComboBox}">
                                 <ComboBoxItem Content="{DynamicResource Rec_MonitorPrimary}" Tag="Primary"/>
                                 <ComboBoxItem Content="{DynamicResource Rec_MonitorCursor}" Tag="Cursor"/>
+                                <ComboBoxItem Content="{DynamicResource Rec_SourceWindow}" Tag="ActiveWindow"/>
                             </ComboBox>
                         </StackPanel>
                         <StackPanel Grid.Column="2">

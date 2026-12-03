@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Runtime.InteropServices;
 
 namespace CryoUtils.Services.Recording
@@ -91,7 +92,44 @@ namespace CryoUtils.Services.Recording
             }
         }
 
-        public bool TryRead(
+        public static bool TryGetTexture2D(IntPtr direct3DSurfacePtr, out IntPtr texture2D)
+        {
+            texture2D = IntPtr.Zero;
+            if (direct3DSurfacePtr == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            IntPtr accessPtr = IntPtr.Zero;
+            try
+            {
+                Guid accessIid = typeof(IDirect3DDxgiInterfaceAccess).GUID;
+                if (Marshal.QueryInterface(direct3DSurfacePtr, in accessIid, out accessPtr) < 0 || accessPtr == IntPtr.Zero)
+                {
+                    return false;
+                }
+
+                var access = (IDirect3DDxgiInterfaceAccess)Marshal.GetObjectForIUnknown(accessPtr);
+                Guid iid = Texture2DGuid;
+                int hr = access.GetInterface(ref iid, out texture2D);
+                Marshal.ReleaseComObject(access);
+                return hr >= 0 && texture2D != IntPtr.Zero;
+            }
+            catch
+            {
+                texture2D = IntPtr.Zero;
+                return false;
+            }
+            finally
+            {
+                if (accessPtr != IntPtr.Zero)
+                {
+                    Marshal.Release(accessPtr);
+                }
+            }
+        }
+
+        public unsafe bool TryRead(
             IntPtr direct3DSurfacePtr,
             out byte[] pixels,
             out int width,
@@ -106,21 +144,11 @@ namespace CryoUtils.Services.Recording
             }
 
             IntPtr source = IntPtr.Zero;
-            IntPtr accessPtr = IntPtr.Zero;
             bool mapped = false;
+            byte[]? rented = null;
             try
             {
-                Guid accessIid = typeof(IDirect3DDxgiInterfaceAccess).GUID;
-                if (Marshal.QueryInterface(direct3DSurfacePtr, in accessIid, out accessPtr) < 0 || accessPtr == IntPtr.Zero)
-                {
-                    return false;
-                }
-
-                var access = (IDirect3DDxgiInterfaceAccess)Marshal.GetObjectForIUnknown(accessPtr);
-                Guid iid = Texture2DGuid;
-                int hr = access.GetInterface(ref iid, out source);
-                Marshal.ReleaseComObject(access);
-                if (hr < 0 || source == IntPtr.Zero)
+                if (!TryGetTexture2D(direct3DSurfacePtr, out source) || source == IntPtr.Zero)
                 {
                     return false;
                 }
@@ -133,21 +161,39 @@ namespace CryoUtils.Services.Recording
 
                 mapped = true;
                 int destinationStride = _width * 4;
-                pixels = new byte[destinationStride * _height];
+                int needed = destinationStride * _height;
+                rented = ArrayPool<byte>.Shared.Rent(needed);
                 int sourceStride = (int)mappedResource.RowPitch;
-                for (int row = 0; row < _height; row++)
+                byte* srcBase = (byte*)mappedResource.Data;
+                fixed (byte* dstBase = rented)
                 {
-                    Marshal.Copy(
-                        IntPtr.Add(mappedResource.Data, row * sourceStride),
-                        pixels,
-                        row * destinationStride,
-                        destinationStride);
+                    if (sourceStride == destinationStride)
+                    {
+                        Buffer.MemoryCopy(srcBase, dstBase, needed, needed);
+                    }
+                    else
+                    {
+                        for (int row = 0; row < _height; row++)
+                        {
+                            Buffer.MemoryCopy(
+                                srcBase + (long)row * sourceStride,
+                                dstBase + (long)row * destinationStride,
+                                destinationStride,
+                                destinationStride);
+                        }
+                    }
                 }
 
+                pixels = rented;
+                rented = null;
                 return true;
             }
             catch
             {
+                if (rented != null)
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
                 return false;
             }
             finally
@@ -165,10 +211,6 @@ namespace CryoUtils.Services.Recording
                 if (source != IntPtr.Zero)
                 {
                     Marshal.Release(source);
-                }
-                if (accessPtr != IntPtr.Zero)
-                {
-                    Marshal.Release(accessPtr);
                 }
             }
         }

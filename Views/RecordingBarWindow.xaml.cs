@@ -19,6 +19,7 @@ namespace CryoUtils.Views
         private readonly RecorderService _gifRecorder = new();
         private readonly RecordingFrameWindow _frame = new();
         private readonly DispatcherTimer _timer;
+        private RecordingHudWindow? _hud;
         private RecordingResult? _gifResult;
         private RecordingSession? _session;
         private string _format = "GIF";
@@ -50,6 +51,9 @@ namespace CryoUtils.Views
             Closed += (_, _) =>
             {
                 _timer.Stop();
+                _hud?.Close();
+                _hud = null;
+                (Application.Current as App)?.SetActiveRecordingBar(null);
                 _frame.Close();
                 if (_format == "MP4")
                 {
@@ -71,13 +75,32 @@ namespace CryoUtils.Views
         private void RecordingBarWindow_Loaded(object sender, RoutedEventArgs e)
         {
             PositionWindow();
-            _frame.Show();
-            _frame.SetBounds(_region);
+            (Application.Current as App)?.SetActiveRecordingBar(this);
             var settings = SettingsService.Instance.Current;
+            if (!settings.RecorderHideBorder)
+            {
+                _frame.Show();
+                _frame.SetBounds(_region);
+            }
+            if (settings.RecorderShowHud)
+            {
+                _hud = new RecordingHudWindow();
+                _hud.Show();
+            }
             if (_format == "MP4")
             {
                 var options = RecordingOptions.FromSettings(settings);
-                _session = new RecordingSession(_region, options);
+                IntPtr windowHandle = IntPtr.Zero;
+                if (string.Equals(options.SourceMode, "ActiveWindow", StringComparison.OrdinalIgnoreCase))
+                {
+                    IntPtr fg = NativeMethods.GetForegroundWindow();
+                    IntPtr selfHandle = new WindowInteropHelper(this).Handle;
+                    if (fg != IntPtr.Zero && fg != selfHandle)
+                    {
+                        windowHandle = fg;
+                    }
+                }
+                _session = new RecordingSession(_region, options, windowHandle);
                 _session.Changed += () => Dispatcher.BeginInvoke(new Action(UpdateUi));
                 _session.StatusChanged += message => Dispatcher.BeginInvoke(new Action(() =>
                 {
@@ -171,6 +194,7 @@ namespace CryoUtils.Views
             if (_format == "MP4" && _session != null)
             {
                 elapsed = _session.Elapsed;
+                _hud?.UpdateBadge($"REC {(int)elapsed.TotalMinutes:D2}:{elapsed.Seconds:D2}", isRecording: true);
                 frames = (int)Math.Min(int.MaxValue, _session.Frames);
                 estimate = 0;
                 try
@@ -325,6 +349,32 @@ namespace CryoUtils.Views
             }
         }
 
+        public async void StopAndSaveFromHotkey()
+        {
+            if (_stopping || _encoding || _finished)
+            {
+                return;
+            }
+
+            _stopping = true;
+            try
+            {
+                bool copy = SettingsService.Instance.Current.RecorderCopyOnStop;
+                if (_format == "MP4")
+                {
+                    await StopAndSaveAsync(copyToClipboard: copy, showSaveDialog: false);
+                }
+                else
+                {
+                    await StopGifAsync(copyToClipboard: copy, showSaveDialog: false);
+                }
+            }
+            finally
+            {
+                _stopping = false;
+            }
+        }
+
         private async void BtnStopCopy_Click(object sender, RoutedEventArgs e)
         {
             if (_encoding)
@@ -420,6 +470,26 @@ namespace CryoUtils.Views
 
                     Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
                     File.Move(temp, destination, overwrite: true);
+                }
+
+                if (options.TargetSizeMb > 0 && File.Exists(destination))
+                {
+                    long targetBytes = (long)options.TargetSizeMb * 1024L * 1024L;
+                    if (new FileInfo(destination).Length > targetBytes)
+                    {
+                        string compressedOut = Path.Combine(
+                            Path.GetDirectoryName(destination)!,
+                            $"{Path.GetFileNameWithoutExtension(destination)}_{options.TargetSizeMb}mb.mp4");
+                        await MediaConversionService.CompressVideoForDiscordAsync(
+                            destination,
+                            compressedOut,
+                            Math.Max(1_000_000L, targetBytes - 350_000L));
+                        if (File.Exists(compressedOut) && new FileInfo(compressedOut).Length > 0)
+                        {
+                            TryDelete(destination);
+                            File.Move(compressedOut, destination, overwrite: true);
+                        }
+                    }
                 }
 
                 await FinishSavedVideoAsync(destination, copyToClipboard);

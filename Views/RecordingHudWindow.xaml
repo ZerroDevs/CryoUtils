@@ -1,0 +1,38 @@
+<Window x:Class="CryoUtils.Views.RecordingHudWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        Focusable="False"
+        IsHitTestVisible="False"
+        ResizeMode="NoResize"
+        SizeToContent="WidthAndHeight"
+        SnapsToDevicePixels="True"
+        UseLayoutRounding="True"
+        FontFamily="{StaticResource SegoeUIVariableText}">
+    <Border Background="#CC14181F"
+            BorderBrush="#33FFFFFF"
+            BorderThickness="1"
+            CornerRadius="4"
+            Padding="9,4">
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+            <Ellipse x:Name="DotIndicator"
+                     Width="7"
+                     Height="7"
+                     Fill="#EF4444"
+                     Margin="0,0,7,0"
+                     VerticalAlignment="Center"/>
+            <TextBlock x:Name="TxtStatus"
+                       Text="REC 00:00"
+                       Foreground="#F3F4F6"
+                       FontFamily="{StaticResource CryoMono}"
+                       FontSize="11"
+                       FontWeight="SemiBold"
+                       VerticalAlignment="Center"/>
+        </StackPanel>
+    </Border>
+</Window>

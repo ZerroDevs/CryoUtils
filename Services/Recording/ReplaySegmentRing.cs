@@ -108,7 +108,8 @@ namespace CryoUtils.Services.Recording
                 _height,
                 _options.NormalizedFps,
                 _bitrate,
-                wantsAudio);
+                wantsAudio,
+                _options.Codec);
             _segmentStartTicks = startTicks;
             HasAudio = _encoder.HasAudio;
             if (wantsAudio && !HasAudio)

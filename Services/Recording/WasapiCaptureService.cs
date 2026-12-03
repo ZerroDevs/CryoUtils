@@ -18,9 +18,13 @@ namespace CryoUtils.Services.Recording
         private const int DEVICE_STATE_ACTIVE = 0x00000001;
         private const int STGM_READ = 0;
         private const int CLSCTX_ALL = 23;
+        private const string VirtualProcessLoopbackDevice = "VAD\\Process_Loopback";
+        private const int AUDIOCLNT_ACTIVATION_TYPE_PROCESS_LOOPBACK = 1;
+        private const int PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE = 0;
 
         private readonly bool _loopback;
         private readonly string? _deviceId;
+        private readonly uint _targetProcessId;
         private readonly object _gate = new();
         private IMMDevice? _device;
         private IAudioClient? _audioClient;
@@ -39,10 +43,11 @@ namespace CryoUtils.Services.Recording
         public bool IsRunning => _running;
         public string LastError { get; private set; } = "";
 
-        public WasapiCaptureService(bool loopback, string? deviceId = null)
+        public WasapiCaptureService(bool loopback, string? deviceId = null, uint targetProcessId = 0)
         {
             _loopback = loopback;
             _deviceId = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId;
+            _targetProcessId = targetProcessId;
         }
 
         public bool Start()
@@ -54,6 +59,10 @@ namespace CryoUtils.Services.Recording
 
             try
             {
+                if (_loopback && _targetProcessId != 0 && StartProcessLoopback(_targetProcessId))
+                {
+                    return true;
+                }
                 var enumerator = CreateEnumerator();
                 IMMDevice? device = null;
                 int hr;
@@ -176,6 +185,160 @@ namespace CryoUtils.Services.Recording
                 LastError = ex.Message;
                 Stop();
                 return false;
+            }
+        }
+
+        private bool StartProcessLoopback(uint pid)
+        {
+            IAudioClient? processClient = null;
+            IntPtr formatPtr = IntPtr.Zero;
+            try
+            {
+                processClient = ActivateProcessLoopbackClient(pid);
+                if (processClient == null)
+                {
+                    return false;
+                }
+
+                // Process loopback virtual device requires explicit WAVEFORMATEX rather than GetMixFormat().
+                _sourceRate = 48_000;
+                _channels = 2;
+                _bits = 32;
+                _isFloat = true;
+                var wfx = new WAVEFORMATEX
+                {
+                    wFormatTag = 3, // WAVE_FORMAT_IEEE_FLOAT
+                    nChannels = 2,
+                    nSamplesPerSec = 48_000,
+                    wBitsPerSample = 32,
+                    nBlockAlign = 8,
+                    nAvgBytesPerSec = 48_000 * 8,
+                    cbSize = 0
+                };
+                formatPtr = Marshal.AllocCoTaskMem(Marshal.SizeOf<WAVEFORMATEX>());
+                Marshal.StructureToPtr(wfx, formatPtr, false);
+
+                int hr = processClient.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    1_000_000,
+                    0,
+                    formatPtr,
+                    IntPtr.Zero);
+                if (hr < 0)
+                {
+                    Release(processClient);
+                    return false;
+                }
+
+                Guid captureIid = typeof(IAudioCaptureClient).GUID;
+                hr = processClient.GetService(ref captureIid, out IntPtr capturePtr);
+                if (hr < 0 || capturePtr == IntPtr.Zero)
+                {
+                    Release(processClient);
+                    return false;
+                }
+
+                _audioClient = processClient;
+                try
+                {
+                    _captureClient = (IAudioCaptureClient)Marshal.GetObjectForIUnknown(capturePtr);
+                }
+                finally
+                {
+                    Marshal.Release(capturePtr);
+                }
+
+                hr = _audioClient.Start();
+                if (hr < 0)
+                {
+                    Stop();
+                    return false;
+                }
+
+                _running = true;
+                _thread = new Thread(CaptureLoop)
+                {
+                    IsBackground = true,
+                    Name = "CryoUtils WASAPI process loopback"
+                };
+                _thread.Start();
+                return true;
+            }
+            catch
+            {
+                Release(processClient);
+                return false;
+            }
+            finally
+            {
+                if (formatPtr != IntPtr.Zero)
+                {
+                    Marshal.FreeCoTaskMem(formatPtr);
+                }
+            }
+        }
+
+        private static IAudioClient? ActivateProcessLoopbackClient(uint pid)
+        {
+            var activation = new AUDIOCLIENT_ACTIVATION_PARAMS
+            {
+                ActivationType = AUDIOCLNT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+                TargetProcessId = pid,
+                ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+            };
+
+            int size = Marshal.SizeOf<AUDIOCLIENT_ACTIVATION_PARAMS>();
+            IntPtr blob = Marshal.AllocCoTaskMem(size);
+            IntPtr propPtr = Marshal.AllocCoTaskMem(24);
+            try
+            {
+                Marshal.StructureToPtr(activation, blob, false);
+                var prop = new PROPVARIANT_BLOB
+                {
+                    vt = 65, // VT_BLOB
+                    cbSize = (uint)size,
+                    pBlobData = blob
+                };
+                Marshal.StructureToPtr(prop, propPtr, false);
+
+                var handler = new ActivationCompletionHandler();
+                Guid iid = typeof(IAudioClient).GUID;
+                int hr = ActivateAudioInterfaceAsync(
+                    VirtualProcessLoopbackDevice,
+                    ref iid,
+                    propPtr,
+                    handler,
+                    out IntPtr asyncOp);
+                if (hr < 0)
+                {
+                    return null;
+                }
+
+                try
+                {
+                    if (!handler.Wait(2000))
+                    {
+                        return null;
+                    }
+                    return handler.Client;
+                }
+                finally
+                {
+                    if (asyncOp != IntPtr.Zero)
+                    {
+                        Marshal.Release(asyncOp);
+                    }
+                }
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                Marshal.FreeCoTaskMem(propPtr);
+                Marshal.FreeCoTaskMem(blob);
             }
         }
 
@@ -562,6 +725,73 @@ namespace CryoUtils.Services.Recording
             public ushort Samples;
             public uint ChannelMask;
             public Guid SubFormat;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct AUDIOCLIENT_ACTIVATION_PARAMS
+        {
+            public int ActivationType;
+            public uint TargetProcessId;
+            public int ProcessLoopbackMode;
+        }
+
+        [StructLayout(LayoutKind.Explicit, Size = 24)]
+        private struct PROPVARIANT_BLOB
+        {
+            [FieldOffset(0)] public ushort vt;
+            [FieldOffset(8)] public uint cbSize;
+            [FieldOffset(16)] public IntPtr pBlobData;
+        }
+
+        [DllImport("mmdevapi.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern int ActivateAudioInterfaceAsync(
+            string deviceInterfacePath,
+            ref Guid riid,
+            IntPtr activationParams,
+            IActivateAudioInterfaceCompletionHandler completionHandler,
+            out IntPtr activationOperation);
+
+        [ComImport]
+        [Guid("41D949AB-9862-444A-80F6-C261334DA5EB")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IActivateAudioInterfaceCompletionHandler
+        {
+            [PreserveSig] int ActivateCompleted(IActivateAudioInterfaceAsyncOperation activateOperation);
+        }
+
+        [ComImport]
+        [Guid("72A22D78-CDE4-431D-B8CC-843A71199B6D")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IActivateAudioInterfaceAsyncOperation
+        {
+            [PreserveSig] int GetActivateResult(out int activateResult, [MarshalAs(UnmanagedType.IUnknown)] out object activatedInterface);
+        }
+
+        private sealed class ActivationCompletionHandler : IActivateAudioInterfaceCompletionHandler
+        {
+            private readonly ManualResetEventSlim _done = new(false);
+            public IAudioClient? Client { get; private set; }
+
+            public int ActivateCompleted(IActivateAudioInterfaceAsyncOperation activateOperation)
+            {
+                try
+                {
+                    if (activateOperation.GetActivateResult(out int hr, out object obj) >= 0 && hr >= 0 && obj is IAudioClient client)
+                    {
+                        Client = client;
+                    }
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    _done.Set();
+                }
+                return 0;
+            }
+
+            public bool Wait(int timeoutMs) => _done.Wait(timeoutMs);
         }
 
         [ComImport]
